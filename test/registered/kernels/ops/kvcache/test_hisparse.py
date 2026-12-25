@@ -479,7 +479,7 @@ def _swap_plan(batch_size: int, width: int) -> HiSparseSwapPlan:
     )
 
 
-@pytest.mark.skipif(is_xpu(), reason="Logical plans require the JIT swap kernel.")
+@pytest.mark.skipif(not is_cuda(), reason="Logical plans require CUDA.")
 @pytest.mark.parametrize("block_tokens", [1, 2])
 def test_logical_swap_plan_matches_host_refill(block_tokens: int) -> None:
     state = _make_state(
@@ -534,6 +534,49 @@ def test_logical_swap_plan_matches_host_refill(block_tokens: int) -> None:
     assert torch.equal(tokens, state["device_buffer_tokens"])
     assert torch.equal(lru, state["lru_slots"])
     assert torch.equal(buffer, state["device_buffer"])
+
+
+@pytest.mark.skipif(not is_cuda(), reason="Logical plans require CUDA.")
+def test_logical_swap_validates_workspace() -> None:
+    storage = torch.arange(4, dtype=torch.int16, device=DEVICE).repeat(4)
+    lru = storage[:8].view(2, 4)
+    plan = _swap_plan(2, 2)._replace(next_lru=storage[8:].view(2, 4))
+    args = dict(
+        req_pool_indices=torch.arange(2, dtype=torch.int32, device=DEVICE),
+        num_real_reqs=torch.tensor([2], dtype=torch.int32, device=DEVICE),
+        device_buffer_tokens=torch.full((2, 5), -1, dtype=torch.int32, device=DEVICE),
+        lru_slots=lru,
+    )
+    selection = dict(
+        top_k=torch.tensor([[0, 1], [0, 1]], dtype=torch.int32, device=DEVICE),
+        seq_lens=torch.full((2,), 2, dtype=torch.int32, device=DEVICE),
+        device_buffer_locs=torch.arange(10, dtype=torch.int32, device=DEVICE).view(
+            2, 5
+        ),
+    )
+    for size in (0, 33, 1056):
+        with pytest.raises(ValueError, match="block_size"):
+            plan_hisparse_swap_in(plan=plan, block_size=size, **selection, **args)
+
+    success = torch.zeros(2, dtype=torch.bool, device=DEVICE)
+    for offset in (0, 1):
+        aliased = plan._replace(next_lru=storage[offset : offset + 8].view(2, 4))
+        with pytest.raises(Exception, match="proposed LRU"):
+            plan_hisparse_swap_in(plan=aliased, **selection, **args)
+        with pytest.raises(Exception, match="proposed LRU"):
+            commit_hisparse_swap_in(plan=aliased, success=success, **args)
+
+    outputs = torch.empty(12, dtype=torch.int32, device=DEVICE)
+    plan = plan._replace(top_k_device_locs=outputs.view(2, 6)[:, :2])
+    with pytest.raises(Exception, match="output locations overlap"):
+        plan_hisparse_swap_in(
+            plan=plan._replace(miss_dst=outputs[3:7].view(2, 2)), **selection, **args
+        )
+    # The packed destinations fit exactly in the gap between the two output rows.
+    plan = plan._replace(miss_dst=outputs[2:6].view(2, 2))
+    plan_hisparse_swap_in(plan=plan, **selection, **args)
+    commit_hisparse_swap_in(plan=plan, success=success, **args)
+    assert plan.top_k_device_locs.tolist() == [[0, 1], [5, 6]]
 
 
 @pytest.mark.skipif(not is_cuda(), reason="Requires CUDA graph replay.")
