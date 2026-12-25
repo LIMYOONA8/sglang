@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Optional
 
+from sglang.kernels import spec
 from sglang.kernels.registry import register_op
 from sglang.kernels.selector import get_kernel
 from sglang.kernels.spec import KernelBackend
@@ -47,6 +48,19 @@ def reshape_and_cache_flash(
 
 
 __all__ = ["reshape_and_cache_flash"]
+
+register_op(
+    "kvcache.plan_hisparse_swap_in",
+    KernelBackend.JIT,
+    spec.CUDA_OR_HIP,
+    module="hisparse",
+)
+register_op(
+    "kvcache.commit_hisparse_swap_in",
+    KernelBackend.JIT,
+    spec.CUDA_OR_HIP,
+    module="hisparse",
+)
 
 
 # Other Triton kernels migrated into this group (from attention/mem_cache
