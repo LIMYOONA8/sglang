@@ -253,6 +253,8 @@ def _jit_hisparse_plan_module(
         raise ValueError(
             "HiSparse request indices and sequence lengths must be int32 or int64."
         )
+    if not 32 <= block_size <= 1024 or block_size % 32:
+        raise ValueError("HiSparse block_size must be a multiple of 32 in [32, 1024].")
     if not 0 < num_top_k * sparse_block_size <= hot_buffer_size <= 32768:
         raise ValueError("HiSparse selection must fit the hot buffer and int16 slots.")
     args = make_cpp_args(

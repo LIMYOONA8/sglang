@@ -724,7 +724,7 @@ __global__ void load_cache_to_device_buffer_kernel(
     if (tid < LRU_WRITEBACK_THREADS) {
       for (int i = tid; i < HOT_BUFFER_SIZE; i += LRU_WRITEBACK_THREADS) {
         if (i < total_misses) {
-          // Misses: just loaded from host, place right before hits
+          // Place miss slots immediately before hits.
           req_lru_slots[total_evictable - total_misses + i] = s_lru_slots_out[HOT_BUFFER_SIZE - 1 - i];
         } else if (i < total_evictable) {
           // Remaining evictables: truly stale, dest at LRU front
@@ -738,7 +738,7 @@ __global__ void load_cache_to_device_buffer_kernel(
 #else
     for (int i = tid; i < HOT_BUFFER_SIZE; i += BLOCK_SIZE) {
       if (i < total_misses) {
-        // Misses: just loaded from host, place right before hits
+        // Place miss slots immediately before hits.
         req_lru_slots[total_evictable - total_misses + i] = s_lru_slots_out[HOT_BUFFER_SIZE - 1 - i];
       } else if (i < total_evictable) {
         // Remaining evictables: truly stale, dest at LRU front
@@ -963,6 +963,25 @@ void load_cache_to_device_buffer(
   }
 }
 
+// Compare a row-strided matrix with a packed tensor of the same element type.
+// Only the first row intersecting or following the packed start can overlap.
+inline bool hisparse_overlaps(const tvm::ffi::TensorView& rows, const tvm::ffi::TensorView& packed) {
+  const auto start = reinterpret_cast<uintptr_t>(rows.data_ptr());
+  const auto begin = reinterpret_cast<uintptr_t>(packed.data_ptr());
+  const auto bytes = rows.dtype().bits / 8;
+  const auto end = begin + packed.numel() * bytes;
+  const auto width = rows.size(1) * bytes;
+  if (rows.numel() == 0 || packed.numel() == 0 || end <= start) {
+    return false;
+  }
+  if (rows.size(0) == 1 || begin < start + width) {
+    return begin < start + width;
+  }
+  const auto stride = rows.stride(0) * bytes;
+  const auto row = (begin - start - width) / stride + 1;
+  return row < static_cast<uintptr_t>(rows.size(0)) && start + row * stride < end;
+}
+
 /// Plan logical misses and stage replacement metadata without touching a backing store.
 template <int BLOCK_SIZE, int NUM_TOP_K, int HOT_BUFFER_SIZE, int BLOCK_TOKENS, typename SeqT, typename ReqT>
 void plan_hisparse_swap_in(
@@ -1011,8 +1030,8 @@ void plan_hisparse_swap_in(
   if (bs == 0) {
     return;
   }
-  CHECK_HOST(lru_slots.data_ptr() != next_lru.data_ptr()) << "The proposed LRU must be separate from the live LRU";
-  CHECK_HOST(top_k_device_locs.data_ptr() != miss_dst.data_ptr()) << "HiSparse output locations overlap";
+  CHECK_HOST(!hisparse_overlaps(lru_slots, next_lru)) << "The proposed LRU must be separate from the live LRU";
+  CHECK_HOST(!hisparse_overlaps(top_k_device_locs, miss_dst)) << "HiSparse output locations overlap";
   constexpr auto smem_bytes = SmemLayout<width, HOT_BUFFER_SIZE>::BYTES;
   auto kernel = load_cache_to_device_buffer_kernel<
       BLOCK_SIZE,
@@ -1129,6 +1148,7 @@ void commit_hisparse_swap_in(
   if (bs == 0) {
     return;
   }
+  CHECK_HOST(!hisparse_overlaps(lru_slots, next_lru)) << "The proposed LRU must be separate from the live LRU";
   LaunchKernel(bs, 256, req_pool_indices.device())(
       commit_hisparse_swap_in_kernel<ReqT>,
       static_cast<const ReqT*>(req_pool_indices.data_ptr()),

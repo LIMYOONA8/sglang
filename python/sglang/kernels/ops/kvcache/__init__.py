@@ -52,13 +52,13 @@ __all__ = ["reshape_and_cache_flash"]
 register_op(
     "kvcache.plan_hisparse_swap_in",
     KernelBackend.JIT,
-    spec.CUDA_OR_HIP,
+    spec.CUDA_ONLY,
     module="hisparse",
 )
 register_op(
     "kvcache.commit_hisparse_swap_in",
     KernelBackend.JIT,
-    spec.CUDA_OR_HIP,
+    spec.CUDA_ONLY,
     module="hisparse",
 )
 
