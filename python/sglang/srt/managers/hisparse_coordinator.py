@@ -77,6 +77,7 @@ from sglang.srt.runtime_context import get_parallel
 if TYPE_CHECKING:
     from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.hisparse.backend import HiSparseRefillBackend
 
 device_module = get_device_module()
 
@@ -605,6 +606,7 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        refill_backend: Optional[HiSparseRefillBackend] = None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -615,6 +617,16 @@ class HiSparseCoordinator:
         # Timing probe: skip the host->device KV bytes to measure the "IO is
         # free" floor. Produces garbage output; benchmarking only.
         self.skip_io = envs.SGLANG_DEBUG_HISPARSE_SKIP_IO.get()
+        if refill_backend is not None and (
+            _is_xpu
+            or self.skip_io
+            or num_draft_tokens
+            or any(shared_index_layers or ())
+        ):
+            raise ValueError(
+                "HiSparse refill requires single-step JIT swap-in without "
+                "shared-index prefetch or skip_io."
+            )
         if _is_xpu and self.skip_io:
             raise ValueError(
                 "SGLANG_DEBUG_HISPARSE_SKIP_IO is unsupported on XPU: the AOT swap-in "
@@ -804,6 +816,19 @@ class HiSparseCoordinator:
         # Scalar tensor: number of real (non-padded) requests in the batch.
         # Updated before each graph replay so padded blocks early-return.
         self.num_real_reqs = torch.zeros(1, dtype=torch.int32, device=device)
+        self._refill = None
+        if refill_backend is not None:
+            from sglang.srt.mem_cache.hisparse.backend import HiSparseRefill
+
+            self._refill = HiSparseRefill(
+                backend=refill_backend,
+                output=self.top_k_device_locs_buffer,
+                device_buffer_tokens=self.req_device_buffer_tokens,
+                device_buffer_locs=self.req_device_buffer_token_locs,
+                lru_slots=self.lru_slots,
+                num_real_reqs=self.num_real_reqs,
+                block_size=self.swap_in_block_size,
+            )
 
         # CPU flag: True means "skip backup on the next decode step" because
         # staging already backed up all prefill tokens.  Cleared after one step.
@@ -1062,6 +1087,8 @@ class HiSparseCoordinator:
         )
         self.spec_swap.allocate_scratch(req.kv.req_pool_idx)
         self.spec_swap.reset(req.kv.req_pool_idx)
+        if self._refill is not None:
+            self._refill.start_request(req.kv.req_pool_idx)
 
     def _grow_device_buffers(
         self,
@@ -1532,6 +1559,16 @@ class HiSparseCoordinator:
         layer_id: int,
         sparse_block_size: int,
     ) -> torch.Tensor:
+        if self._refill is not None:
+            layer = self.mem_pool_device.layer_router.read(layer_id)
+            return self._refill.swap_in(
+                pool_layer=layer.route.index,
+                device_buffers=(layer.key(), layer.value()),
+                req_pool_indices=req_pool_indices,
+                seq_lens=seq_lens,
+                top_k=top_k_blocks,
+                sparse_block_size=sparse_block_size,
+            )
         assert self.is_m3_hisparse
         num_reqs = req_pool_indices.size(0)
         num_selected_tokens = top_k_blocks.size(1) * sparse_block_size
@@ -1594,6 +1631,14 @@ class HiSparseCoordinator:
         """
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
+        if self._refill is not None:
+            return self._refill.swap_in(
+                pool_layer=layer_id,
+                device_buffers=(self.mem_pool_device.kv_buffer[layer_id],),
+                req_pool_indices=req_pool_indices,
+                seq_lens=compressed_seq_lens,
+                top_k=top_k_result,
+            )
         if not self.enable_prefetch:
             return self._run_swap_in_kernel(
                 req_pool_indices,

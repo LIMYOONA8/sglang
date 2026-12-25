@@ -51,6 +51,7 @@ def _coordinator(kvcache, *, is_dsv4=False):
         callers_pass_model_layer_ids=not is_dsv4,
     )
     coordinator.enable_prefetch = False
+    coordinator._refill = None
     coordinator.skip_io = False
     coordinator.top_k = 2
     coordinator.device_buffer_size = 4
