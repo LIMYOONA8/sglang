@@ -2,19 +2,165 @@
 
 import random
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from sglang.srt.mem_cache.deepseek_v4_buffer_info import DSV4PagedBufferInfo
+from sglang.srt.mem_cache.device_pool_info import (
+    DevicePoolInfo,
+    KVBufferLayout,
+    KVBuffers,
+    MHABufferInfo,
+    MLABufferInfo,
+)
+from sglang.srt.mem_cache.hicache_storage import PoolName
 from sglang.srt.mem_cache.hisparse.storage import (
     BlockRange,
     HiSparseStorageAllocator,
     StorageLease,
     StorageReservation,
+    describe_hisparse_pool,
 )
 from sglang.test.ci.ci_register import register_cpu_ci
 
 register_cpu_ci(est_time=2, suite="base-a-test-cpu")
+
+
+def _pool(info, layer_ids=(17,)):
+    kv = DevicePoolInfo(
+        pool_name=PoolName.KV,
+        indices_from_pool=PoolName.KV,
+        layer_ids=layer_ids,
+        buffer_info=info,
+    )
+    index = SimpleNamespace(pool_name=PoolName.INDEXER)
+    return SimpleNamespace(get_device_pool_infos=lambda: (index, kv))
+
+
+@pytest.mark.parametrize(
+    "dtype,width,group", [(torch.bfloat16, 576, 3), (torch.uint8, 656, 6)]
+)
+def test_mla_physical_order_and_history_capacity(dtype, width, group):
+    slab = torch.zeros(2, 8, 1, width + 16, dtype=dtype)
+    a, b = slab[:, :, :, 8 : 8 + width]
+    info = MLABufferInfo(
+        buffers=(b, a),
+        data_ptrs=None,
+        layer_indices=(1, 0),
+        device_layer_num=2,
+        page_size=4,
+        kv_lora_rank=512,
+        qk_rope_head_dim=64,
+        kv_cache_dim=width,
+        dtype=dtype,
+        device=a.device,
+        packed_fp8=dtype == torch.uint8,
+    )
+    layers = describe_hisparse_pool(_pool(info, (29, 17)))
+    for i, layer in enumerate(layers):
+        assert layer.pool_layer == i and layer.slots == 8
+        assert layer.row_bytes == width * dtype.itemsize
+        (segment,) = layer.segments
+        assert segment.dtype == torch.uint8
+        assert segment[1, 2].data_ptr() == (a, b)[i][6].data_ptr()
+        assert layer.required_blocks(0) == 0
+        assert layer.required_blocks(group) == 1
+        assert layer.required_blocks(group + 1) == 2
+        assert layer.required_blocks(2**60 + 1) == (2**60 + group) // group
+    allocator = HiSparseStorageAllocator(
+        100,
+        request_capacity=1,
+        row_bytes=[layer.row_bytes for layer in layers],
+        device=a.device,
+    )
+    limits = [100, 101]
+    ticket = allocator.reserve(
+        [layer.required_blocks(n) for layer, n in zip(layers, limits)]
+    )
+    allocator.bind(ticket, 0, 1, row_limits=limits)
+    assert allocator.mapping.layer_args(1)[2] == layers[1].row_bytes
+
+
+def _mha_pool(k, v, layout=KVBufferLayout.NHD):
+    buffers = KVBuffers(
+        k=(k,), v=(v,), k_data_ptrs=None, v_data_ptrs=None, layout=layout
+    )
+    return _pool(
+        MHABufferInfo(
+            buffers=buffers,
+            page_size=4,
+            head_num=2,
+            head_dim=k.size(-1),
+            v_head_dim=v.size(-1),
+            dtype=k.dtype,
+            device=k.device,
+        )
+    )
+
+
+def test_kv_widths_strides_and_large_rows():
+    slab = torch.empty(5, 4096 + 16, dtype=torch.bfloat16)
+    k = slab[:, :3072].view(5, 2, 1536)
+    v = slab[:, 3072:4096].view(5, 2, 512)
+    (layer,) = describe_hisparse_pool(_mha_pool(k, v))
+    keys, values = layer.segments
+    assert (keys.size(2), values.size(2)) == (6144, 2048)
+    assert keys[4, 0].data_ptr() == k[4].data_ptr()
+    assert values[4, 0].data_ptr() == v[4].data_ptr()
+    assert layer.required_blocks(7) == 14
+    for rows in (-1, True, 2**62):
+        with pytest.raises(ValueError):
+            layer.required_blocks(rows)
+
+
+def test_hnd_heads_are_separate_segments():
+    k, v = torch.empty(2, 3, 2, 4, 64, dtype=torch.bfloat16)
+    (layer,) = describe_hisparse_pool(_mha_pool(k, v, KVBufferLayout.HND))
+    assert layer.row_bytes == 512 and layer.slots == 12
+    assert [s[2, 3].data_ptr() for s in layer.segments] == [
+        buf[2, h, 3].data_ptr() for buf in (k, v) for h in range(2)
+    ]
+
+
+def test_paged_scale_boundary_and_padding():
+    pages = torch.zeros(2, 37440, dtype=torch.uint8)
+    info = DSV4PagedBufferInfo.from_buffers((pages,), page_slots=64, layout="v4")
+    layout = SimpleNamespace(
+        value="v4",
+        page_bytes=lambda n: 37440,
+        row_addressing=lambda n: (576, n * 576, 8),
+    )
+    pool = SimpleNamespace(
+        paged_buffer_info=lambda: info, kv_layout=layout, compress_ratio=4
+    )
+    (layer,) = describe_hisparse_pool(pool)
+    data, scales = layer.segments
+    assert (layer.slots, layer.compress_ratio, layer.row_bytes) == (128, 4, 584)
+    assert layer.required_blocks(8) == 2
+    for row in (63, 64):
+        p, s = divmod(row, 64)
+        assert data[p, s].data_ptr() == pages[p, 576 * s].data_ptr()
+        assert scales[p, s].data_ptr() == pages[p, 36864 + 8 * s].data_ptr()
+    scales.fill_(1)
+    assert torch.all(pages[:, 36864:37376] == 1)
+    assert not pages[:, :36864].any() and not pages[:, 37376:].any()
+    pool.compress_ratio = 1
+    with pytest.raises(ValueError):
+        describe_hisparse_pool(pool)
+
+
+def test_reject_invalid_kv_views():
+    k, v = torch.zeros(2, 8, 2, 64)
+    for bad in (k, v[:4], v[:1].expand_as(v), v[:, :, ::2]):
+        with pytest.raises(ValueError):
+            describe_hisparse_pool(_mha_pool(k, bad))
+    slab = torch.empty(8, 256)
+    k = slab[:, :128].view(8, 2, 64)
+    v = slab[:, 120:248].view(8, 2, 64)
+    with pytest.raises(ValueError, match="Overlapping"):
+        describe_hisparse_pool(_mha_pool(k, v))
 
 
 def test_large_block_ids_are_exact_and_layer_order_is_stable():

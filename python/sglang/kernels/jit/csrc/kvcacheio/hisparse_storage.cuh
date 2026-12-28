@@ -2,6 +2,8 @@
 
 #include <sgl_kernel/utils.cuh>
 
+#include <sgl_kernel/deepseek_v4/kvcacheio.cuh>
+
 #include <initializer_list>
 
 namespace sglang {
@@ -111,6 +113,87 @@ __global__ void publish(
   }
   e.published_rows = ends[b];
   success[b] = true;
+}
+
+struct Segment {
+  uint8_t* base;
+  int64_t page_stride, slot_stride, bytes;
+};
+
+template <typename Index>
+struct Transfer {
+  const Index* slots;
+  const int64_t* page_ids;
+  const int32_t* offsets;
+  const int32_t* counts;
+  const int32_t* real;
+  bool* success;
+  uint8_t* pages;
+  int64_t width, slot_count, page_count, row_bytes, page_slots;
+};
+
+// Validate the whole request before any segment can mutate its destination.
+template <typename Index>
+__global__ void check_transfer(Transfer<Index> t) {
+  const int64_t b = blockIdx.x;
+  const bool valid = *t.real >= 0 && *t.real <= gridDim.x;
+  const bool padding = valid && b >= *t.real;
+  const int64_t n = valid && !padding ? t.counts[b] : 0;
+  const int64_t span = 1 + (t.row_bytes - 1) / 4096;
+  bool ok = valid && (padding || t.success[b]) && n >= 0 && n <= t.width;
+  for (int64_t i = threadIdx.x; ok && i < n; i += blockDim.x) {
+    const int64_t j = b * t.width + i;
+    const int64_t offset = t.offsets[j];
+    ok = t.slots[j] >= 0 && t.slots[j] < t.slot_count && t.page_ids[j] >= 0 && t.page_ids[j] <= t.page_count - span &&
+         offset >= 0 && (offset == 0 || (offset <= 4096 - t.row_bytes && offset % t.row_bytes == 0));
+  }
+  const bool accepted = __syncthreads_and(ok);
+  if (threadIdx.x == 0) t.success[b] = accepted;
+}
+
+template <typename Index>
+__global__ void clear_groups(Transfer<Index> t) {
+  const int64_t j = blockIdx.x;
+  const int64_t b = j / t.width;
+  if (b >= *t.real || !t.success[b] || j % t.width >= t.counts[b] || t.offsets[j] != 0) return;
+  auto* dst = reinterpret_cast<int32_t*>(t.pages + t.page_ids[j] * 4096);
+  const int64_t words = (1 + (t.row_bytes - 1) / 4096) * 1024;
+  for (int64_t i = threadIdx.x; i < words; i += blockDim.x)
+    dst[i] = 0;
+}
+
+template <bool Pack>
+__device__ void copy_bytes(uint8_t* kv, uint8_t* staging, int64_t bytes) {
+  auto* src = Pack ? kv : staging;
+  auto* dst = Pack ? staging : kv;
+  if ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst) | bytes) % 8 == 0) {
+    for (int64_t i = threadIdx.x; i < bytes / 8; i += blockDim.x)
+      reinterpret_cast<int64_t*>(dst)[i] = reinterpret_cast<const int64_t*>(src)[i];
+  } else {
+    for (int64_t i = threadIdx.x; i < bytes; i += blockDim.x)
+      dst[i] = src[i];
+  }
+}
+
+template <typename Index, bool Pack>
+__global__ void transfer(Transfer<Index> t, Segment first, Segment second, int64_t start, bool paged) {
+  const int64_t j = blockIdx.x;
+  const int64_t b = j / t.width;
+  if (b >= *t.real || !t.success[b] || j % t.width >= t.counts[b]) return;
+  const int64_t slot = t.slots[j];
+  auto* staging = t.pages + t.page_ids[j] * 4096 + t.offsets[j] + start;
+  if (paged) {
+    const auto ptrs = device::hisparse::get_pointer_paged(first.base, static_cast<int32_t>(slot));
+    copy_bytes<Pack>(reinterpret_cast<uint8_t*>(ptrs.value_ptr), staging, first.bytes);
+    copy_bytes<Pack>(reinterpret_cast<uint8_t*>(ptrs.scale_ptr), staging + first.bytes, second.bytes);
+    return;
+  }
+  const auto page = slot / t.page_slots;
+  const auto row = slot % t.page_slots;
+  copy_bytes<Pack>(first.base + page * first.page_stride + row * first.slot_stride, staging, first.bytes);
+  if (second.base)
+    copy_bytes<Pack>(
+        second.base + page * second.page_stride + row * second.slot_stride, staging + first.bytes, second.bytes);
 }
 
 using tvm::ffi::TensorView;
@@ -246,6 +329,82 @@ void publish_rows(
       static_cast<const bool*>(completed.data_ptr()),
       static_cast<bool*>(success.data_ptr()),
       batch);
+}
+
+template <typename Index, bool Pack>
+void transfer_rows(
+    TensorView first,
+    tvm::ffi::Optional<TensorView> second,
+    TensorView pages,
+    TensorView slots,
+    TensorView page_ids,
+    TensorView offsets,
+    TensorView counts,
+    TensorView real,
+    TensorView success,
+    int64_t row_bytes,
+    int64_t start,
+    bool initialize) {
+  using namespace host;
+  auto device_id = SymbolicDevice{};
+  device_id.set_options<kDLGPU>();
+  auto B = SymbolicSize{"batch"};
+  auto W = SymbolicSize{"width"};
+  auto P = SymbolicSize{"pool pages"};
+  auto S = SymbolicSize{"page slots"};
+  TensorMatcher({B, W}).with_dtype<Index>().with_device(device_id).verify(slots);
+  TensorMatcher({B, W}).with_dtype<int64_t>().with_device(device_id).verify(page_ids);
+  TensorMatcher({B, W}).with_dtype<int32_t>().with_device(device_id).verify(offsets);
+  TensorMatcher({B}).with_dtype<int32_t>().with_device(device_id).verify(counts);
+  TensorMatcher({1}).with_dtype<int32_t>().with_device(device_id).verify(real);
+  TensorMatcher({B}).with_dtype(DLDataType{kDLBool, 8, 1}).with_device(device_id).verify(success);
+  TensorMatcher({-1, 4096}).with_dtype<uint8_t>().with_device(device_id).verify(pages);
+  CHECK_HOST(reinterpret_cast<uintptr_t>(pages.data_ptr()) % 4 == 0) << "Unaligned HiSparse staging pages";
+  auto segment = [&](TensorView view) {
+    TensorMatcher({P, S, -1}).with_strides({-1, -1, 1}).with_dtype<uint8_t>().with_device(device_id).verify(view);
+    CHECK_HOST(
+        view.size(0) > 0 && view.size(1) > 0 && view.size(2) > 0 &&
+        (view.size(1) == 1 || view.stride(1) >= view.size(2)) &&
+        (view.size(0) == 1 || view.stride(0) >= (view.size(1) - 1) * view.stride(1) + view.size(2)))
+        << "Invalid HiSparse segment strides";
+    return Segment{static_cast<uint8_t*>(view.data_ptr()), view.stride(0), view.stride(1), view.size(2)};
+  };
+  const auto a = segment(first);
+  const auto z = second.has_value() ? segment(second.value()) : Segment{};
+  CHECK_HOST(
+      start >= 0 && start < row_bytes && a.bytes <= row_bytes - start && z.bytes <= row_bytes - start - a.bytes &&
+      B.unwrap() <= INT32_MAX && W.unwrap() <= INT32_MAX && B.unwrap() * W.unwrap() <= INT32_MAX)
+      << "Invalid HiSparse transfer dimensions";
+  if (!B.unwrap()) return;
+  if (start == 0) {
+    if constexpr (Pack) {
+      check_workspace({pages, success}, {slots, page_ids, offsets, counts, real});
+    } else {
+      check_workspace({success}, {pages, slots, page_ids, offsets, counts, real});
+    }
+  }
+  const Transfer<Index> t{
+      static_cast<const Index*>(slots.data_ptr()),
+      static_cast<const int64_t*>(page_ids.data_ptr()),
+      static_cast<const int32_t*>(offsets.data_ptr()),
+      static_cast<const int32_t*>(counts.data_ptr()),
+      static_cast<const int32_t*>(real.data_ptr()),
+      static_cast<bool*>(success.data_ptr()),
+      static_cast<uint8_t*>(pages.data_ptr()),
+      slots.size(1),
+      first.size(0) * first.size(1),
+      pages.size(0),
+      row_bytes,
+      first.size(1)};
+  if (start == 0) LaunchKernel(B.unwrap(), 128, pages.device())(check_transfer<Index>, t);
+  if (!W.unwrap()) return;
+  const auto grid = B.unwrap() * W.unwrap();
+  if (Pack && initialize && start == 0) LaunchKernel(grid, 256, pages.device())(clear_groups<Index>, t);
+  using namespace device::hisparse;
+  const bool paged = t.page_slots == kPageSize && t.slot_count <= INT32_MAX && a.bytes == kValueBytes &&
+                     z.bytes == kScaleBytes && a.page_stride == kPageBytes && z.page_stride == kPageBytes &&
+                     a.slot_stride == kValueBytes && z.slot_stride == kScaleBytes && z.base == a.base + kScaleOffset;
+  LaunchKernel(grid, 128, pages.device())(transfer<Index, Pack>, t, a, z, start, paged);
 }
 }  // namespace hisparse_storage
 }  // namespace sglang

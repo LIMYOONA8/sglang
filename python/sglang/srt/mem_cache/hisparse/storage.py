@@ -18,6 +18,163 @@ def _required_blocks(rows: int, width: int) -> int:
     return blocks
 
 
+@dataclass(frozen=True, eq=False)
+class HiSparseLayerLayout:
+    """Zero-copy uint8 segments in storage order, indexed by [page, slot, byte].
+
+    Flat buffers with a partial page use one slot per view page. Each pointer
+    includes its offset. The first two strides are in bytes, including padding.
+    """
+
+    pool_layer: int
+    segments: tuple[torch.Tensor, ...]
+    compress_ratio: int = 1
+
+    @property
+    def row_bytes(self) -> int:
+        return sum(segment.size(2) for segment in self.segments)
+
+    @property
+    def slots(self) -> int:
+        pages, slots, _ = self.segments[0].shape
+        return pages * slots
+
+    def required_blocks(self, logical_rows: int) -> int:
+        """History rows are already compressed and may exceed hot pool capacity."""
+        return _required_blocks(logical_rows, self.row_bytes)
+
+
+def _flat_segment(
+    buffer: torch.Tensor, heads: int, dim: int, page_size: int
+) -> torch.Tensor:
+    from sglang.srt.mem_cache.layout.paged_view import paged_row_view
+
+    if (
+        buffer.shape[1:] != (heads, dim)
+        or min(buffer.size(0), heads, dim, page_size) <= 0
+        or buffer.stride(2) != 1
+        or (heads > 1 and buffer.stride(1) != dim)
+        or buffer.stride(0) < heads * dim
+    ):
+        raise ValueError("Expected non-overlapping, dense HiSparse KV rows")
+    return paged_row_view(
+        buffer, page_size if buffer.size(0) % page_size == 0 else 1
+    ).view(torch.uint8)
+
+
+def _paged_layers(pool) -> tuple[HiSparseLayerLayout, ...]:
+    info = pool.paged_buffer_info()
+    layout = pool.kv_layout
+    slots = info.page_slots
+    if (
+        info.layout != "v4"
+        or layout.value != info.layout
+        or slots != 64
+        or pool.compress_ratio != 4
+        or info.page_bytes != layout.page_bytes(slots)
+    ):
+        raise ValueError("Unsupported HiSparse paged KV layout")
+    # Match get_pointer_paged: two dense regions followed by page padding.
+    data_stride, scale_base, scale_stride = layout.row_addressing(slots)
+    layers = []
+    for index, pages in enumerate(info.buffers):
+        if (
+            pages.dtype != torch.uint8
+            or pages.shape[1:] != (info.page_bytes,)
+            or pages.size(0) == 0
+            or pages.stride() != (info.page_bytes, 1)
+        ):
+            raise ValueError("Invalid HiSparse KV page geometry")
+        data = pages[:, :scale_base].view(pages.size(0), slots, data_stride)
+        scales = pages[:, scale_base : scale_base + slots * scale_stride].view(
+            pages.size(0), slots, scale_stride
+        )
+        layers.append(HiSparseLayerLayout(index, (data, scales), pool.compress_ratio))
+    return tuple(layers)
+
+
+def _check_kv_ranges(k: torch.Tensor, v: torch.Tensor) -> None:
+    """Allow disjoint allocations and disjoint columns of a shared slab."""
+    first, second = sorted((k, v), key=torch.Tensor.data_ptr)
+    stride = first.stride(0)
+    distance = (second.data_ptr() - first.data_ptr()) // first.element_size()
+    if distance >= (first.size(0) - 1) * stride + first[0].numel():
+        return
+    offset = distance % stride if stride else 0
+    if (
+        stride != second.stride(0)
+        or offset < first[0].numel()
+        or offset + second[0].numel() > stride
+    ):
+        raise ValueError("Overlapping HiSparse K/V buffers")
+
+
+def _flat_layers(pool) -> tuple[HiSparseLayerLayout, ...]:
+    from sglang.srt.mem_cache.device_pool_info import (
+        KVBufferLayout,
+        MHABufferInfo,
+        MLABufferInfo,
+    )
+    from sglang.srt.mem_cache.hicache_storage import PoolName
+
+    (kv,) = (p for p in pool.get_device_pool_infos() if p.pool_name == PoolName.KV)
+    info = kv.buffer_info
+    if not isinstance(info, (MLABufferInfo, MHABufferInfo)) or info.scales is not None:
+        raise ValueError("Unsupported HiSparse KV buffers or external scales")
+    info.validate(layer_ids=kv.layer_ids)
+    buffers = info.buffers
+    if isinstance(info, MLABufferInfo):
+        if not isinstance(buffers, tuple) or set(info.layer_indices) != set(
+            range(info.device_layer_num)
+        ):
+            raise ValueError("Expected a complete local MLA pool")
+        return tuple(
+            HiSparseLayerLayout(
+                i, (_flat_segment(buf, 1, info.kv_cache_dim, info.page_size),)
+            )
+            for i, buf in sorted(zip(info.layer_indices, buffers))
+        )
+
+    def segments(buf, dim):
+        if buffers.layout == KVBufferLayout.NHD:
+            return (_flat_segment(buf, info.head_num, dim, info.page_size),)
+        if (
+            buffers.layout == KVBufferLayout.HND
+            and buf.shape[1:] == (info.head_num, info.page_size, dim)
+            and buf.size(0) > 0
+            and buf.is_contiguous()
+        ):
+            # Heads occupy separate regions in a physical page.
+            return buf.view(torch.uint8).unbind(1)
+        raise ValueError("Unsupported HiSparse K/V geometry")
+
+    layers = []
+    for i, (k, v) in enumerate(zip(buffers.k, buffers.v)):
+        keys = segments(k, info.head_dim)
+        values = segments(v, info.v_head_dim)
+        if keys[0].shape[:2] != values[0].shape[:2]:
+            raise ValueError("Mismatched HiSparse K/V slots")
+        _check_kv_ranges(k, v)
+        layers.append(HiSparseLayerLayout(i, keys + values))
+    return tuple(layers)
+
+
+def describe_hisparse_pool(pool) -> tuple[HiSparseLayerLayout, ...]:
+    """Describe get_hisparse_kvcache() once, in local physical layer order.
+
+    The caller routes model layers to pool indices, including PP and hybrid
+    remapping. Index, SWA and other resident pools have no storage rows here.
+    """
+    layers = (
+        _paged_layers(pool)
+        if hasattr(pool, "paged_buffer_info")
+        else _flat_layers(pool)
+    )
+    if not layers or len({s.device for layer in layers for s in layer.segments}) != 1:
+        raise ValueError("Expected a nonempty HiSparse pool on one device")
+    return layers
+
+
 class BlockRange(NamedTuple):
     """A contiguous run of 4 KiB blocks relative to the backing store."""
 

@@ -68,6 +68,18 @@ register_op(
     module="hisparse_storage",
 )
 register_op(
+    "kvcache.pack_hisparse_rows",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hisparse_storage",
+)
+register_op(
+    "kvcache.unpack_hisparse_rows",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hisparse_storage",
+)
+register_op(
     "kvcache.publish_hisparse_rows",
     KernelBackend.JIT,
     spec.CUDA_ONLY,
