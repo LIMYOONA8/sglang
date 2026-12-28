@@ -61,6 +61,18 @@ register_op(
     spec.CUDA_ONLY,
     module="hisparse",
 )
+register_op(
+    "kvcache.resolve_hisparse_rows",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hisparse_storage",
+)
+register_op(
+    "kvcache.publish_hisparse_rows",
+    KernelBackend.JIT,
+    spec.CUDA_ONLY,
+    module="hisparse_storage",
+)
 
 
 # Other Triton kernels migrated into this group (from attention/mem_cache
