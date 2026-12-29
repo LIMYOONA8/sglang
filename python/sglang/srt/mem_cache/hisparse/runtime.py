@@ -61,8 +61,9 @@ class MFlashKVRuntime:
     Fill blocks[:count] with relative block IDs and pages[:count] for writes.
     Leave enabled at 1 or clear it on device to suppress a failed operation.
     Queue submit, complete and all consumers on the opening stream. Do not
-    mutate the workspace between submit and complete. Retire captured graphs
-    before close. The Local transport uses GPU addresses directly with lkey 0.
+    mutate the workspace between submit and complete. Capture both in the same
+    graph or neither. Discard incomplete captures without replay and retire all
+    graphs before close. The Local transport uses GPU addresses with lkey 0.
     """
 
     def __init__(self, config: MFlashKVConfig, capacity: int) -> None:
@@ -132,10 +133,16 @@ class MFlashKVRuntime:
         if torch.cuda.current_stream() != self._stream:
             raise RuntimeError("MFlashKV requires the opening CUDA stream")
 
+    def _capture_id(self) -> int | None:
+        if torch.cuda.is_current_stream_capturing():
+            return self._module.capture_id(self._link)
+        return None
+
     def _submit(self, *, write: bool) -> None:
         if self._state != _State.READY:
             raise RuntimeError("MFlashKV link is not ready for submission")
         self._check_stream()
+        self._submission_capture = self._capture_id()
         self._state = _State.FAILED
         rc = self._module.submit(
             self._link,
@@ -169,6 +176,8 @@ class MFlashKVRuntime:
         if self._state != _State.SUBMITTED:
             raise RuntimeError("No outstanding MFlashKV submission")
         self._check_stream()
+        if self._submission_capture != self._capture_id():
+            raise RuntimeError("MFlashKV submit and complete must share a CUDA capture")
         self._state = _State.FAILED
         rc = self._module.finish(self._link, self._batch, self._report)
         self._check("finish", rc)
@@ -184,7 +193,9 @@ class MFlashKVRuntime:
         with torch.cuda.device(self._stream.device):
             if torch.cuda.is_current_stream_capturing():
                 raise RuntimeError("Cannot close MFlashKV during graph capture")
-            if self._state == _State.SUBMITTED:
+            # An abandoned capture never initialized the device batch. Only
+            # eager submissions have outstanding work to finish here.
+            if self._state == _State.SUBMITTED and self._submission_capture is None:
                 with torch.cuda.stream(self._stream):
                     self.complete()
             # close_link synchronizes before releasing mappings. On failure

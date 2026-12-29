@@ -103,6 +103,16 @@ int32_t close_link(LinkRef ref) {
   return io::close_link(&ref->link);
 }
 
+int64_t capture_id(LinkRef ref) {
+  CHECK_HOST(ref->ready) << "MFlashKV link is closed";
+  const auto stream = host::LaunchKernel::resolve_device({kDLCUDA, ref->gpu});
+  cudaStreamCaptureStatus status{};
+  unsigned long long id = 0;
+  const auto rc = cudaStreamGetCaptureInfo(stream, &status, &id);
+  CHECK_HOST(rc == cudaSuccess && status == cudaStreamCaptureStatusActive) << "Expected active MFlashKV capture";
+  return static_cast<int64_t>(id);
+}
+
 // Matches the int64 device report returned by MFlashKVRuntime.complete.
 struct BatchReport {
   int64_t success, index, block, code, sct, sc, fault, count;

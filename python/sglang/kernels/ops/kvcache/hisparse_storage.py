@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Iterable
 
 import torch
 
@@ -30,7 +30,9 @@ def _jit_storage_module(index_dtype: torch.dtype) -> Module:
     )
 
 
-def _check_segment_ranges(segment: torch.Tensor, ranges: list[tuple[int, int]]) -> None:
+def _check_segment_ranges(
+    segment: torch.Tensor, ranges: Iterable[tuple[int, int]]
+) -> None:
     """Check contiguous buffers against a padded [page, slot, byte] view."""
     pages, slots, width = segment.shape
     page_stride, slot_stride, _ = segment.stride()
@@ -50,6 +52,33 @@ def _check_segment_ranges(segment: torch.Tensor, ranges: list[tuple[int, int]]) 
         slot = max(0, (begin - first - width) // slot_stride + 1) if slots > 1 else 0
         if first + slot * slot_stride < end:
             raise ValueError("HiSparse KV segment and transfer buffers overlap")
+
+
+def _check_unpack_pair(a: torch.Tensor, b: torch.Tensor) -> None:
+    """Check two writable segments, including views into the same padded slab."""
+    if a.data_ptr() > b.data_ptr():
+        a, b = b, a
+    pages, slots, width = a.shape
+    end = a.data_ptr() + (pages - 1) * a.stride(0) + (slots - 1) * a.stride(1) + width
+    base = b.data_ptr()
+    if end <= base:
+        return
+    # With equal page strides every collision translates back to b's first
+    # page. An earlier page of a ends before the corresponding page of b.
+    step, stride, _ = b.stride()
+    if step == a.stride(0):
+        pages = 1
+    size = b.size(2)
+    if stride == size:
+        slots, size = 1, slots * size
+    _check_segment_ranges(
+        a,
+        (
+            (base + p * step + s * stride, size)
+            for p in range(pages)
+            for s in range(slots)
+        ),
+    )
 
 
 def _transfer_rows(
@@ -77,7 +106,7 @@ def _transfer_rows(
     )
     ranges = [(b.data_ptr(), b.nbytes) for b in buffers if b.numel()]
     total = 0
-    for segment in segments:
+    for i, segment in enumerate(segments):
         if (
             segment.ndim != 3
             or segment.shape[:2] != segments[0].shape[:2]
@@ -94,6 +123,9 @@ def _transfer_rows(
         ):
             raise ValueError("Invalid HiSparse row segment")
         _check_segment_ranges(segment, ranges)
+        if not pack:
+            for previous in segments[:i]:
+                _check_unpack_pair(previous, segment)
         total += segment.size(2)
     if type(row_bytes) is not int or row_bytes != total:
         raise ValueError(

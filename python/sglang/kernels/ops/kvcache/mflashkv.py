@@ -32,6 +32,7 @@ def load_mflashkv_module(source_dir: str) -> Module:
             ("make_link", "make_link"),
             ("open_link", "open_link"),
             ("close_link", "close_link"),
+            ("capture_id", "capture_id"),
             ("submit", "submit"),
             ("finish", "finish"),
         ],

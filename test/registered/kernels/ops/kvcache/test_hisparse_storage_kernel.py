@@ -263,6 +263,21 @@ def test_transfer_checks_all_segments_before_launch():
             with pytest.raises(ValueError, match="mapped row width"):
                 op((kv,), pages, slots, *args, row_bytes=width)
     assert torch.equal(slab, before) and success.all() and not slots.any()
+    # Individually valid segments may still write the same bytes, even
+    # across separate launches. Detect this before changing any output.
+    for starts in ((0, 2), (0, 4, 2)):
+        segments = tuple(kv[:, :, i : i + 4] for i in starts)
+        with pytest.raises(ValueError, match="overlap"):
+            unpack_hisparse_rows(
+                segments, pages, slots, *args, row_bytes=4 * len(starts)
+            )
+        assert torch.equal(slab, before) and success.all()
+    # Disjoint columns share a backing allocation and overlapping bounding boxes.
+    unpack_hisparse_rows(
+        (kv[:, :, :4], kv[:, :, 4:8]), pages, slots, *args, row_bytes=8
+    )
+    assert torch.equal(kv[0, 0, :8], pages[0, :8])
+    slab.copy_(before)
     # A descriptor can occupy the gap between two padded rows.
     padded = slab[1:].view(1, 2, 2048)[:, :, :256]
     gap = slab[1:, 256:260].view(torch.int32)
@@ -635,6 +650,113 @@ def test_storage_mock_replay_and_page_failures(widths):
     writer.replay()
     assert store.issued.all() and not published.any()
     assert table[:, 0, 4:].tolist() == [[0, 3], [0, 3]]
+
+
+def test_logical_plan_storage_commit_replay():
+    from sglang.kernels.ops.kvcache.hisparse import (
+        HiSparseSwapPlan,
+        commit_hisparse_swap_in,
+        plan_hisparse_swap_in,
+    )
+    from sglang.kernels.ops.kvcache.hisparse_storage import (
+        publish_hisparse_rows,
+        resolve_hisparse_rows,
+        unpack_hisparse_rows,
+    )
+
+    device = torch.device("cuda")
+    allocator = HiSparseStorageAllocator(
+        2, request_capacity=2, row_bytes=[512], device=device
+    )
+    for slot in range(2):
+        allocator.bind(allocator.reserve([1]), slot, 1, row_limits=[8])
+    mapping = allocator.mapping.layer_args(0)
+    store = _MockPageStore(2, 1, device)
+    # Same logical row, different request data. Other offsets retain poison.
+    store.data[0, 2048:2560].fill_(11)
+    store.data[1, 2048:2560].fill_(22)
+    ids = torch.tensor([1, 0], dtype=torch.int32, device=device)
+    gens = torch.ones(2, dtype=torch.int64, device=device)
+    real = torch.tensor([2], dtype=torch.int32, device=device)
+    lengths = torch.full_like(gens, 8)
+    ok = torch.empty_like(ids, dtype=torch.bool)
+    batch = (ids, gens, real)
+    publish_hisparse_rows(
+        *mapping, *batch, torch.zeros_like(gens), lengths, torch.ones_like(ok), ok
+    )
+    assert ok.all()
+    tags = torch.tensor([[0, 1, 2, 3, -1]] * 2, dtype=torch.int32, device=device)
+    locs = torch.arange(10, dtype=torch.int32, device=device).view(2, 5)
+    lru = torch.arange(4, dtype=torch.int16, device=device).repeat(2, 1)
+    top = torch.tensor([[4, 4, 1, 1]] * 2, dtype=torch.int32, device=device)
+    kv = torch.full((10, 1, 512), 55, dtype=torch.uint8, device=device)
+    plan = HiSparseSwapPlan(
+        top_k_device_locs=torch.empty_like(top),
+        miss_rows=torch.empty_like(top, dtype=torch.int64),
+        miss_dst=torch.empty_like(top),
+        miss_count=torch.empty_like(ids),
+        miss_slots=torch.empty_like(lru),
+        next_lru=torch.empty_like(lru),
+    )
+    blocks = torch.empty_like(plan.miss_rows)
+    offsets = torch.empty_like(top)
+    common = dict(
+        req_pool_indices=ids,
+        num_real_reqs=real,
+        device_buffer_tokens=tags,
+        lru_slots=lru,
+        plan=plan,
+    )
+
+    def step():
+        plan_hisparse_swap_in(
+            top_k=top, device_buffer_locs=locs, seq_lens=lengths, **common
+        )
+        resolve_hisparse_rows(
+            *mapping, *batch, plan.miss_rows, plan.miss_count, blocks, offsets, ok
+        )
+        store.submit(blocks, ok, write=False)
+        unpack_hisparse_rows(
+            (kv,),
+            store.pages,
+            plan.miss_dst,
+            blocks + 1,
+            offsets,
+            plan.miss_count,
+            real,
+            ok,
+            row_bytes=mapping[2],
+        )
+        commit_hisparse_swap_in(success=ok, **common)
+
+    real.zero_()
+    graph = _capture(step)
+    real.fill_(2)
+    store.failed[0] = True
+    graph.replay()
+    assert plan.miss_count.tolist() == [1, 1]
+    assert plan.top_k_device_locs.tolist() == [[5, 5, 6, 6], [0, 0, 1, 1]]
+    assert ok.tolist() == [True, False]
+    assert tags[:, 0].tolist() == [0, 4] and lru[0].tolist() == [0, 1, 2, 3]
+    expected = torch.full_like(kv, 55)
+    expected[5].fill_(22)
+    assert torch.equal(kv, expected)
+
+    store.failed.zero_()
+    gens[1] = 0
+    graph.replay()
+    assert ok.tolist() == [True, False] and not store.issued.any()
+    assert tags[0, 0].item() == 0 and torch.equal(kv, expected)
+    gens[1] = 1
+    real.fill_(1)
+    graph.replay()
+    assert plan.miss_count.tolist() == [0, 0] and not store.issued.any()
+    assert tags[0, 0].item() == 0 and torch.equal(kv, expected)
+    real.fill_(2)
+    graph.replay()
+    expected[0].fill_(11)
+    assert ok.all() and store.issued.tolist() == [True, False]
+    assert tags[:, 0].tolist() == [4, 4] and torch.equal(kv, expected)
 
 
 if __name__ == "__main__":

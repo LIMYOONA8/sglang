@@ -95,6 +95,32 @@ def test_capture_rejects_open_and_close(link, monkeypatch):
     rt.close()
 
 
+@pytest.mark.parametrize("submit,finish", [(None, 1), (1, None), (1, 2), (1, 1)])
+def test_submission_capture_boundary(link, monkeypatch, submit, finish):
+    rt, native = link
+    rt.open()
+    capture = submit
+    monkeypatch.setattr(
+        torch.cuda, "is_current_stream_capturing", lambda: capture is not None
+    )
+    native.capture_id.side_effect = lambda _: capture
+    rt.submit_read()
+    capture = finish
+    if submit == finish:
+        rt.complete()
+        native.finish.assert_called_once()
+    else:
+        with pytest.raises(RuntimeError, match="capture"):
+            rt.complete()
+        native.finish.assert_not_called()
+    capture = None
+    rt.close()
+    # Close can finish an eager submission after capture ends, but cannot
+    # execute the finish half of an abandoned graph.
+    assert native.finish.call_count == int(submit is None or submit == finish)
+    native.close_link.assert_called_once()
+
+
 @pytest.mark.parametrize("operation", ["open_link", "submit", "finish"])
 def test_link_error_requires_cleanup(link, operation):
     rt, native = link
