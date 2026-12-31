@@ -2,7 +2,14 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repo="${HISPARSE_REPO:-$here/../sglang}"
-python_bin="${PYTHON:-/usr/local/bin/python}"
+python_bin="${PYTHON:-}"
+if [[ -z "$python_bin" ]]; then
+    python_bin="$(command -v python || command -v python3 || true)"
+fi
+if [[ -z "$python_bin" ]] || ! command -v "$python_bin" >/dev/null 2>&1; then
+    echo "Python not found. Activate the CUDA Python environment or set PYTHON=/path/to/python." >&2
+    exit 2
+fi
 mode="${1:-gpu}"
 case "$mode" in cpu|gpu) ;; *) echo "Usage: $0 [cpu|gpu]" >&2; exit 2 ;; esac
 repo="$(cd "$repo" && pwd)"
