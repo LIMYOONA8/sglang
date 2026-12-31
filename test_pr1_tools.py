@@ -1,10 +1,34 @@
 import json
+import os
 from types import SimpleNamespace
 import pytest
 from benchmark_pr1 import read_rows
 from benchmark_pr1 import REVS, cases, measure
 from compare_pr1 import report, summarize
 from run_pr1_gpu import schedule, validate
+
+
+def test_dependency_paths(monkeypatch, tmp_path):
+    from run_pr1_gpu import DEPS, pythonpath
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(["extra", "", "extra"]))
+    paths = pythonpath(tmp_path).split(os.pathsep)
+    assert paths[0] == str(tmp_path / "python")
+    assert str(DEPS) in paths
+    assert paths.count(str(tmp_path / "extra")) == 1
+    assert "" not in paths
+
+
+def test_pr2_requires_plan_storage_commit(tmp_path):
+    xml = tmp_path / "pr20.xml"
+    xml.write_text(
+        "<testsuite>"
+        + "".join(f'<testcase name="case{i}"/>' for i in range(18))
+        + "</testsuite>"
+    )
+    with pytest.raises(ValueError, match="pr2 expected"):
+        validate(xml, "pr2")
 
 
 def fixture_data():
@@ -72,6 +96,7 @@ def test_report(tmp_path):
     (tmp_path / "samples.jsonl").write_text("\n".join(map(json.dumps, records)))
     (tmp_path / "pr20.xml").write_text(
         "<testsuite>"
+        '<testcase name="test_logical_plan_storage_commit_replay"/>'
         + "".join(f'<testcase name="case{i}"/>' for i in range(17))
         + "</testsuite>"
     )
@@ -113,6 +138,52 @@ def test_skip(tmp_path):
     xml.write_text('<testsuite><testcase name="a"><skipped/></testcase></testsuite>')
     with pytest.raises(ValueError):
         validate(xml, "pr1")
+
+
+def test_pr1_xml_requires_repeated_cases(tmp_path):
+    xml = tmp_path / "pr1.xml"
+    names = [
+        "test_logical_swap_plan_matches_host_refill[1]",
+        "test_logical_swap_plan_matches_host_refill[2]",
+        "test_logical_swap_validates_workspace",
+        "test_logical_swap_replay_skips_failed_and_padded_requests",
+    ]
+    names += [
+        f"test_logical_swap_repeated_selection[{s}]"
+        for s in ("hit", "miss", "nonadjacent", "block", "newest")
+    ]
+    names += [f"native{i}" for i in range(34)]
+    data = (
+        "<testsuite>"
+        + "".join(f'<testcase name="{name}"/>' for name in names)
+        + "".join(f'<testcase name="hip{i}"><skipped/></testcase>' for i in range(8))
+        + "</testsuite>"
+    )
+    xml.write_text(data)
+    assert validate(xml, "pr1") == "43 passed, 8 skipped"
+    xml.write_text(data.replace("[nonadjacent]", "[unexpected]"))
+    with pytest.raises(ValueError):
+        validate(xml, "pr1")
+
+
+@pytest.mark.parametrize("target,batch,rate", [(True, 64, 0.001), ("all-hit", 32, 0)])
+def test_recheck(target, batch, rate):
+    cfg, records = fixture_data()
+    cfg["recheck"] = target
+    records = [
+        r
+        for r in records
+        if r["case"][0] == "host" and r["case"][2] == batch and r["case"][5] == rate
+    ]
+    details = []
+    _, rows = summarize(cfg, records, details)
+    assert len([line for line in details if "|AB|" in line or "|BA|" in line]) == 12
+    assert any("P99" in line for line in details)
+    assert len(rows) == 4
+    assert rows[0]["ab_pct"] == pytest.approx(10)
+    assert rows[0]["ba_pct"] == pytest.approx(10)
+    assert rows[0]["slower_rounds"] == 3
+    assert rows[2]["slower_rounds"] == 0
 
 
 def test_reset_is_outside_timing():

@@ -6,12 +6,12 @@ import math
 import sys
 from pathlib import Path
 from statistics import median
-from benchmark_pr1 import REVS, cases
+from benchmark_pr1 import REVS, INTERNAL_REVS, cases
 from run_pr1_gpu import schedule, validate
 
 
-def summarize(cfg, records):
-    if cfg["revs"] != REVS:
+def summarize(cfg, records, details=None):
+    if cfg["revs"] not in (REVS, INTERNAL_REVS):
         raise ValueError("Revision mismatch")
     data = {}
     cards = {}
@@ -34,8 +34,8 @@ def summarize(cfg, records):
         data[key] = us
     groups = {}
     for gpu, rev, r, group in schedule(cfg["gpus"], cfg["rounds"]):
-        for case in cases(cfg["smoke"], group == "logical"):
-            key = gpu, case, r, REVS[rev]
+        for case in cases(cfg["smoke"], group == "logical", cfg.get("recheck", False)):
+            key = gpu, case, r, cfg["revs"][rev]
             if key not in data:
                 raise ValueError(f"Missing samples {key}")
             groups.setdefault((gpu, case), {}).setdefault(rev, []).append(data.pop(key))
@@ -93,6 +93,42 @@ def summarize(cfg, records):
                 )
             )
             item.update(delta_pct=d, min_pct=min(ds), max_pct=max(ds), status=status)
+            ab = [x for i, x in enumerate(ds) if (i + cfg["gpus"].index(gpu)) % 2 == 0]
+            ba = [x for i, x in enumerate(ds) if (i + cfg["gpus"].index(gpu)) % 2 == 1]
+            item.update(
+                ab_pct=median(ab) if ab else "",
+                ba_pct=median(ba) if ba else "",
+                slower_rounds=sum(x > 0 for x in ds),
+            )
+            if details is not None and cfg.get("recheck"):
+                details.extend(
+                    [
+                        "",
+                        f"### GPU {gpu} · {mode} · B={b} · miss={rate}",
+                        "",
+                        "|Round|Order|Base µs|PR1 µs|Δ µs|Δ %|",
+                        "|---:|---|---:|---:|---:|---:|",
+                    ]
+                )
+                for i, delta in enumerate(ds):
+                    order = "AB" if (i + cfg["gpus"].index(gpu)) % 2 == 0 else "BA"
+                    base, pr1 = (median(versions[key][i]) for key in ("base", "pr1"))
+                    details.append(
+                        f"|{i + 1}|{order}|{base:.3f}|{pr1:.3f}|{pr1 - base:+.3f}|{delta:+.3f}|"
+                    )
+                details.extend(
+                    [
+                        "",
+                        f"Paired median {d:+.3f}% · PR1 slower {item['slower_rounds']}/{len(ds)}",
+                    ]
+                )
+                for label, group in (("AB", ab), ("BA", ba)):
+                    if group:
+                        details.append(f"- {label} median {median(group):+.3f}%")
+                for p in (50, 95, 99):
+                    details.append(
+                        f"- P{p} {item[f'base_p{p}_us']:.3f} → {item[f'pr1_p{p}_us']:.3f} µs"
+                    )
         rows.append(item)
     return cards, rows
 
@@ -103,8 +139,9 @@ def report(out):
         f"- {suite} {g} · " + validate(out / f"{suite}{g}.xml", suite)
         for suite, g in cfg["suites"]
     ]
+    details = []
     with (out / "samples.jsonl").open() as f:
-        cards, rows = summarize(cfg, map(json.loads, f))
+        cards, rows = summarize(cfg, map(json.loads, f), details)
     with (out / "summary.csv").open("w", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -112,7 +149,8 @@ def report(out):
     lines = [
         "# HiSparse CUDA",
         "",
-        f"ee08a3c5 → d79dc6d6 · {cfg['rounds']} rounds · smoke={cfg['smoke']}",
+        f"{cfg['revs']['base'][:8]} → {cfg['revs']['pr1'][:8]} · {cfg['rounds']} rounds · smoke={cfg['smoke']}",
+        f"PR1 tree {cfg.get('trees', {}).get('pr1', 'unknown')} · warmup={cfg.get('warmup')} · samples={cfg['samples']}",
         *tests,
     ]
     for gpu, (uuid, name, torch, cuda) in cards.items():
@@ -152,6 +190,9 @@ def report(out):
                 lines.append(
                     "|" + "|".join(vals[:2] + ["/".join(vals[2:8])] + vals[8:]) + "|"
                 )
+    lines.extend(details)
+    if details:
+        print("\n".join(details))
     (out / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(out / "report.md")
 

@@ -8,13 +8,23 @@ from functools import partial
 
 REVS = {
     "base": "ee08a3c52a29ae934b92ae6b59fd2275e4abfbfc",
-    "pr1": "d79dc6d6f67d769654f0a79f995bdc9848e5c4c3",
-    "pr2": "420625ccd017470762c70c179d9cc0f20f937730",
+    "pr1": "aeca32484fc64cc945447826b082db3926678af2",
+    "pr2": "34cc978cbc2e3ecca1cbf894b81d1d42b1853a26",
+}
+INTERNAL_REVS = {
+    "base": "864c73d2e4b17d65c848c784857ed6cb723edda8",
+    "pr1": "123533945b99a162b6de07d2c73e6bd51f77904a",
+    "pr2": "1875bc6bc198ab98a291834e7fbfb823bb7aa92e",
+}
+TREES = {
+    "base": "ed0182c8484b087c4a1eeeffe96defc6ffa2475c",
+    "pr1": "9382c1c50a0aa03ce3d58ed8b5210516feac4110",
+    "pr2": "e2e8b0e2718462377f441ede6dff7b6e907d3305",
 }
 NATIVE = "test/registered/kernels/benchmark/kvcache/bench_hisparse.py"
 
 
-def cases(smoke, logical):
+def cases(smoke, logical, recheck=False):
     # batch, hot slots, selected tokens, miss fraction, row bytes, CTA threads
     matrix = [
         (1, 4096, 512, 0.2, 512, 256),
@@ -26,6 +36,18 @@ def cases(smoke, logical):
         (32, 4096, 2048, 1, 512, 1024),
         (32, 4096, 2048, 0.2, 512, 1024),
     ]
+    if recheck:
+        target = (
+            (32, 4096, 2048, 0, 512, 1024)
+            if recheck == "all-hit"
+            else (64, 8192, 2048, 0.001, 656, 960)
+        )
+        if target not in matrix:
+            raise ValueError("Recheck target missing from the main sweep")
+        if not logical:
+            for mode in ["eager", "graph"]:
+                yield "host", mode, *target
+        return
     if not logical:
         for b in [1] if smoke else [1, 10, 100]:
             for h in [4096] if smoke else [4096, 8192]:
@@ -190,7 +212,7 @@ def worker(root, out, gpu, rev, r, group):
     props = torch.cuda.get_device_properties(0)
     meta = dict(
         gpu=gpu,
-        revision=REVS[rev],
+        revision=settings["revs"][rev],
         round=int(r),
         name=props.name,
         uuid=str(getattr(props, "uuid", gpu)),
@@ -204,7 +226,9 @@ def worker(root, out, gpu, rev, r, group):
         torch.cuda.stream(torch.cuda.Stream()),
         (Path(out) / "samples.jsonl").open("a") as f,
     ):
-        for case in cases(settings["smoke"], group == "logical"):
+        for case in cases(
+            settings["smoke"], group == "logical", settings.get("recheck", False)
+        ):
             torch.manual_seed(42)
             op, _, b, h, _, rate, *_ = case
             print(gpu, rev, r, case, flush=True)
