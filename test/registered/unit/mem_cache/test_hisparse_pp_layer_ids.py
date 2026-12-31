@@ -156,5 +156,44 @@ def test_dsv4_compressed_layer_index_is_not_shifted():
         )
 
 
+@pytest.mark.parametrize("ratio", [1, 4])
+def test_direct_backup_selects_completed_rows(ratio):
+    pool = _device_pool(
+        HiSparseC4DevicePool if ratio == 4 else HiSparseDSATokenToKVPool,
+        start_layer=10,
+        layer_num=1,
+    )
+    pool.compress_ratio = ratio
+    pool.register_mapping(torch.arange(64) + 1)
+    coordinator = _coordinator(pool, is_dsv4=ratio == 4)
+    coordinator.compress_ratio = ratio
+    coordinator.decode_producer_stream = None
+    coordinator.req_to_token_pool = SimpleNamespace(
+        req_to_token=torch.arange(32).view(1, 32)
+    )
+    coordinator.req_to_device_buffer = torch.tensor([[1, 2, 3, 17, 21]])
+    lease = SimpleNamespace(req_pool_idx=0)
+    seen = []
+
+    def append(owner, start, slots):
+        assert owner is lease and start == len(seen)
+        seen.extend(slots.tolist())
+
+    backup = SimpleNamespace(
+        compress_ratio=ratio, queued_rows=lambda _: len(seen), append=append
+    )
+    for length in (ratio - 1, ratio, 3 * ratio, 3 * ratio):
+        coordinator.backup_direct_prefill(backup, lease, length)
+    assert seen == [1, 2, 3]
+    for length in range(3 * ratio + 1, 6 * ratio + 2):
+        coordinator.backup_direct_decode(backup, [lease], torch.tensor([length]))
+    assert seen == [1, 2, 3, 17, 21, 21]
+    with pytest.raises(ValueError, match="position"):
+        coordinator.backup_direct_decode(backup, [lease], torch.tensor([8 * ratio + 1]))
+    coordinator.req_to_device_buffer[0, 4] = 0
+    coordinator.backup_direct_decode(backup, [lease], torch.tensor([7 * ratio + 1]))
+    assert seen[-1] == -1
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))

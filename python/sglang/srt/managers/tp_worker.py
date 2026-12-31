@@ -787,6 +787,36 @@ class TpModelWorker(BaseTpWorker):
                 pp_proxy_tensors=pp_proxy_tensors,
             )
             logits_output, can_run_cuda_graph = out.logits_output, out.can_run_graph
+            if out.hisparse_failed_rows:
+                from sglang.srt.mem_cache.hisparse.refill import HiSparseDecodeError
+
+                facts = forward_batch.sampling_info.facts
+                if (
+                    batch is None
+                    or is_verify
+                    or folded is not None
+                    or facts.grammar
+                    or facts.custom_logit_processor
+                    or facts.watermark
+                    or facts.penalties
+                    or facts.logit_bias
+                    or self.model_runner.forward_observer is not None
+                    or self.model_runner.sampling_observer is not None
+                    or self.model_runner.canary_manager is not None
+                    or self.model_runner.uocr_greedy_graph is not None
+                    or forward_batch.ngram_embedding_info is not None
+                    or batch.beam_tail is not None
+                    or any(
+                        req.beam_group is not None or req.return_sampling_mask
+                        for req in batch.reqs
+                    )
+                ):
+                    raise HiSparseDecodeError(out.hisparse_failed_rows[0][1])
+                # Keep the sampler's batch shape. Failed rows contain only
+                # synthetic finite logits. Their tokens are excluded from relay
+                # and result processing.
+                failed = [i for i, _ in out.hisparse_failed_rows]
+                logits_output.next_token_logits[failed] = 0
             if folded is not None:
                 from sglang.srt.model_executor.encoder_swa_replay import (
                     drop_folded_rows,
@@ -820,6 +850,7 @@ class TpModelWorker(BaseTpWorker):
                     else self.model_runner.runner_ids.own_plan(batch)
                 ),
                 kv_weight_version_record=out.kv_weight_version_record,
+                hisparse_failed_rows=out.hisparse_failed_rows,
             )
             if (
                 batch is not None

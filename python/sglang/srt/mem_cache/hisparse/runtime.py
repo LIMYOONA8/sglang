@@ -9,7 +9,9 @@ import msgspec
 import torch
 
 
-class MFlashKVConfig(msgspec.Struct, frozen=True, kw_only=True):
+class MFlashKVConfig(
+    msgspec.Struct, frozen=True, kw_only=True, forbid_unknown_fields=True
+):
     """One exclusive local queue and an explicit range of 4 KiB blocks."""
 
     source_dir: str
@@ -19,6 +21,23 @@ class MFlashKVConfig(msgspec.Struct, frozen=True, kw_only=True):
     index: int = 0
     target_device: str = "/dev/mflashkv_target"
     timeout_ns: int = 5_000_000_000
+
+    @classmethod
+    def from_storage(cls, extra: dict) -> MFlashKVConfig | None:
+        """Parse only the storage namespace. The attention backend is separate."""
+        if "storage" not in extra:
+            return None
+        storage = extra["storage"]
+        if not isinstance(storage, dict):
+            raise ValueError("HiSparse storage must be an object")
+        if storage == {"backend": "host"}:
+            return None
+        options = storage.copy()
+        if options.pop("backend", None) != "mflashkv":
+            raise ValueError("Expected HiSparse storage backend host or mflashkv")
+        if "ssd" in extra or "refill_backend" in extra:
+            raise ValueError("Conflicting HiSparse storage backends")
+        return msgspec.convert(options, type=cls, strict=True)
 
     def __post_init__(self) -> None:
         if (
@@ -129,7 +148,8 @@ class MFlashKVRuntime:
             raise
         self._state = _State.READY
 
-    def _check_stream(self) -> None:
+    def check_stream(self) -> None:
+        """Check ownership before sharing staging buffers with a caller."""
         if torch.cuda.current_stream() != self._stream:
             raise RuntimeError("MFlashKV requires the opening CUDA stream")
 
@@ -141,7 +161,7 @@ class MFlashKVRuntime:
     def _submit(self, *, write: bool) -> None:
         if self._state != _State.READY:
             raise RuntimeError("MFlashKV link is not ready for submission")
-        self._check_stream()
+        self.check_stream()
         self._submission_capture = self._capture_id()
         self._state = _State.FAILED
         rc = self._module.submit(
@@ -175,7 +195,7 @@ class MFlashKVRuntime:
         """
         if self._state != _State.SUBMITTED:
             raise RuntimeError("No outstanding MFlashKV submission")
-        self._check_stream()
+        self.check_stream()
         if self._submission_capture != self._capture_id():
             raise RuntimeError("MFlashKV submit and complete must share a CUDA capture")
         self._state = _State.FAILED

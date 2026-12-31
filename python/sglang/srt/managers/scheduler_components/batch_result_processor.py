@@ -1231,6 +1231,7 @@ class SchedulerBatchResultProcessor:
         output_ids = []
         grammar_rejected_rows = [False] * len(batch.reqs)
         if batch.forward_mode.is_decode():
+            failed = dict(result.hisparse_failed_rows)
             if batch.spec_algorithm.is_none():
                 accept_lens = [1] * len(batch.reqs)
                 stride = 1
@@ -1238,6 +1239,9 @@ class SchedulerBatchResultProcessor:
                 accept_lens = result.accept_lens_cpu = result.accept_lens.tolist()
                 stride = _get_speculative_output_stride(result)
             for i, req in enumerate(batch.reqs):
+                if i in failed:
+                    output_ids.append([])
+                    continue
                 run = next_token_ids[i * stride : i * stride + accept_lens[i]]
                 # The beam coordinator commits a beam row's tokens.
                 if (
@@ -1498,6 +1502,7 @@ class SchedulerBatchResultProcessor:
         # states the loop below observes. Beam + spec is rejected at admission.
         reqs_still_in_batch = self._reqs_still_in_batch(batch, still_in_batch_rows)
         num_uncommitted_tokens = 0
+        hisparse_failed = dict(result.hisparse_failed_rows)
         verify_result = (
             result
             if is_spec and needs_verify_progress(self.tree_cache, batch)
@@ -1512,6 +1517,16 @@ class SchedulerBatchResultProcessor:
             if not still_in_batch_rows[i]:
                 # Left the batch after launch; its over-allocated tokens are
                 # freed in `release_kv_cache`.
+                continue
+
+            if i in hisparse_failed:
+                req.request_finish(
+                    FINISH_ABORT(hisparse_failed[i], HTTPStatus.SERVICE_UNAVAILABLE)
+                )
+                req.update_finish_state(0)
+                req.time_stats.set_last_decode_finish_time()
+                num_uncommitted_tokens += 1
+                self._release_uncommitted_abort(req, release_ops=release_ops)
                 continue
 
             if result.output_emitted:

@@ -417,6 +417,45 @@ class TestRowsStillInBatch(CustomTestCase):
 
 
 class TestSamplingMaskStatusErrors(CustomTestCase):
+    def test_hisparse_partial_decode_retires_only_failed_row(self):
+        processor = _make_processor(self)
+        failed, healthy = _DecodeReq(), _DecodeReq()
+        failed.rid, healthy.rid = "failed", "healthy"
+        failed.multimodal_inputs = None
+        failed.output_ids = [7]
+        failed.update_finish_state = Mock()
+        batch = _decode_batch(failed)
+        batch.reqs = [failed, healthy]
+        batch.batch_size = lambda: 2
+        result = GenerationBatchResult(
+            logits_output=LogitsProcessorOutput(
+                next_token_logits=None, hidden_states=torch.tensor([[99.0], [22.0]])
+            ),
+            next_token_ids=torch.tensor([99, 8]),
+            hisparse_failed_rows=((0, "Direct read failed"),),
+        )
+        with (
+            patch(
+                "sglang.srt.managers.scheduler_components.request_retirer.release_kv_cache"
+            ) as release,
+            patch.object(
+                SchedulerBatchResultProcessor, "_maybe_update_reasoning_tokens"
+            ),
+            patch.object(
+                SchedulerBatchResultProcessor, "_handle_finish_state_updated_req"
+            ),
+        ):
+            processor.process_batch_result_decode(batch, result)
+
+        self.assertEqual(failed.output_ids, [7])
+        self.assertEqual(failed.hidden_states, [])
+        self.assertEqual(failed.to_finish.status_code, 503)
+        failed.update_finish_state.assert_called_once_with(0)
+        self.assertEqual(healthy.output_ids, [8])
+        self.assertEqual(healthy.hidden_states, [[22.0]])
+        release.assert_called_once_with(failed, processor.tree_cache, checkpoint=False)
+        self.assertEqual(processor.metrics_reporter.num_generated_tokens, 1)
+
     def test_decode_abort_releases_cache_without_committing_token(self):
         processor = _make_processor(self)
         req = _DecodeReq()

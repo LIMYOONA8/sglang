@@ -16,8 +16,10 @@ from sglang.srt.mem_cache.device_pool_info import (
     MLABufferInfo,
 )
 from sglang.srt.mem_cache.hicache_storage import PoolName
+from sglang.srt.mem_cache.hisparse.backup import HiSparseBackup
 from sglang.srt.mem_cache.hisparse.storage import (
     BlockRange,
+    HiSparseLayerLayout,
     HiSparseStorageAllocator,
     StorageLease,
     StorageReservation,
@@ -415,6 +417,229 @@ def test_mapping_geometry_and_capacity_boundaries():
         0,
         2,
     ]
+
+
+def test_backup_compressed_admission_and_retirement():
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(block_count=4),
+        capacity=1,
+        pages=torch.empty((1, 4096), dtype=torch.uint8),
+        blocks=torch.empty(1, dtype=torch.int64),
+        count=torch.zeros(1, dtype=torch.int32),
+    )
+    layers = [
+        HiSparseLayerLayout(i, (runtime.pages.view(1, 8, 512),), compress_ratio=4)
+        for i in range(2)
+    ]
+    backup = HiSparseBackup(layers, runtime, request_capacity=1)
+    # Two groups per layer at 16 compressed rows, no extra group for 3 tokens.
+    with pytest.raises(ValueError, match="total"):
+        backup.reserve(68)
+    ticket = backup.reserve(67)
+    assert backup.reserve(4) is None
+    lease = backup.bind(ticket, 0, 1)
+    assert not backup.cancel(ticket)
+    with pytest.raises(ValueError, match="Gap"):
+        backup.append(lease, 1, torch.arange(1))
+    with pytest.raises(ValueError, match="limit"):
+        backup.append(lease, 0, torch.arange(17))
+    event = SimpleNamespace(query=lambda: False)
+    assert backup.retire(lease, [event])
+    assert not backup.retire(lease, [])
+    assert backup.reserve(4) is None
+    event.query = lambda: True
+    assert backup.storage.reclaim_completed() == 1
+    ticket = backup.reserve(3)
+    with pytest.raises(ValueError, match="generation"):
+        backup.bind(ticket, 0, 1)
+    new = backup.bind(ticket, 0, 2)
+    with pytest.raises(ValueError, match="Inactive"):
+        backup.append(lease, 0, torch.arange(1))
+    with pytest.raises(ValueError, match="limit"):
+        backup.append(new, 0, torch.arange(1))
+    assert backup.retire(new, [])
+    assert backup.cancel(backup.reserve(67))
+    assert backup.storage.available_blocks == 4
+
+
+def test_backup_admission_cancel_and_reuse_waits_only_for_its_slot():
+    class Request:
+        origin_input_ids = [1, 2]
+        sampling_params = SimpleNamespace(max_new_tokens=6)
+
+        def __init__(self, slot):
+            self.kv = SimpleNamespace(req_pool_idx=slot)
+
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(block_count=3),
+        capacity=1,
+        pages=torch.empty((1, 4096), dtype=torch.uint8),
+        blocks=torch.empty(1, dtype=torch.int64),
+        count=torch.zeros(1, dtype=torch.int32),
+    )
+    layer = HiSparseLayerLayout(0, (runtime.pages.view(1, 8, 512),))
+    backup = HiSparseBackup([layer], runtime, request_capacity=2)
+    a, b, c = Request(0), Request(1), Request(0)
+    assert backup.reserve_request(a)
+    with pytest.raises(RuntimeError, match="Duplicate"):
+        backup.reserve_request(a)
+    backup.cancel_request(a)
+    backup.cancel_request(a)
+    assert backup.storage.available_blocks == 3
+    for req in (a, b, c):
+        assert backup.reserve_request(req)
+    assert not backup.reserve_request(Request(0))
+    old = backup.bind_request(a)
+    assert backup.bind_request(a) is old
+    backup.bind_request(b)
+    backup.stage_result(old, 0)
+    assert backup.staged[0]
+    with pytest.raises(ValueError, match="Incomplete"):
+        backup.stage_result(old, 1)
+    first, second = _Event(), _Event()
+    backup.release_request(a, [first])
+    backup.release_request(b, [second])
+    first.failed = True
+    with pytest.raises(RuntimeError, match="event failed"):
+        backup.bind_request(c)
+    assert backup.storage.available_blocks == 0
+    first.failed = False
+    new = backup.bind_request(c)
+    assert first.done and not second.done and new.generation > old.generation
+    with pytest.raises(ValueError, match="Inactive"):
+        backup.stage_result(old, 0)
+    backup.success[0] = False
+    backup.stage_result(new, 0)
+    assert not backup.staged[0]
+    backup.release_request(a, [])
+    assert backup.request_lease(c) is new
+    backup.release_request(c, [])
+    backup.storage.drain()
+    assert second.done and backup.storage.available_blocks == 3
+
+
+def test_decode_snapshot_rejects_reordering_and_stale_reuse():
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode
+
+    state = HiSparseDecode(torch.empty((3, 8), dtype=torch.int32), 16)
+    ticket = StorageReservation((BlockRange(0, 1),))
+    a = StorageLease(2, 7, ticket)
+    b = StorageLease(0, 9, ticket)
+    ids = torch.tensor([2, 0])
+    state.prepare([a, b])
+    with pytest.raises(RuntimeError, match="Overlapping"):
+        state.prepare([b, a])
+    with pytest.raises(RuntimeError, match="slot 2, generation 7"):
+        with state.forward(ids.flip(0)):
+            pytest.fail("Mismatched identities must be rejected before forward")
+    assert not state.success[:2].any()
+    assert state.identities[:, :2].tolist() == [[2, 0], [7, 9]]
+    with pytest.raises(RuntimeError, match="Missing"):
+        with state.forward(ids):
+            pytest.fail("Cannot replay a consumed snapshot")
+    state.prepare([StorageLease(2, 11, ticket)])
+    with state.forward(ids[:1]):
+        assert state.identities[1, 0].item() == 11
+        assert state.success[0] and state.errors[0].eq(-1).all()
+    assert not state.batch_size
+
+
+def test_decode_cancel_invalidates_only_matching_pending_generation():
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode
+
+    state = HiSparseDecode(torch.empty((2, 4), dtype=torch.int32), 4)
+    ticket = StorageReservation((BlockRange(0, 1),))
+    old = StorageLease(0, 1, ticket)
+    current = StorageLease(0, 2, ticket)
+    peer = StorageLease(1, 3, ticket)
+    state.prepare([current, peer])
+    assert not state.cancel(old)
+    assert state.cancel(current)
+    assert not state.cancel(peer)
+    with pytest.raises(RuntimeError, match="Missing"):
+        with state.forward(torch.tensor([0, 1])):
+            pytest.fail("Cancelled batch must not execute")
+    state.prepare([peer])
+    with state.forward(torch.tensor([1])):
+        assert state.success[:1].all()
+
+
+def test_decode_clears_active_state_after_forward_exception():
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode
+
+    state = HiSparseDecode(torch.empty((1, 4), dtype=torch.int32), 4)
+    lease = StorageLease(0, 1, StorageReservation((BlockRange(0, 1),)))
+    state.prepare([lease])
+    with pytest.raises(ValueError, match="failed launch"):
+        with state.forward(torch.tensor([0])):
+            raise ValueError("failed launch")
+    state.prepare([lease])
+    with state.forward(torch.tensor([0])):
+        assert state.success.all()
+
+
+def test_decode_partial_failure_keeps_healthy_rows_and_resets_snapshot():
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode, HiSparseDecodeError
+
+    state = HiSparseDecode(torch.empty((3, 4), dtype=torch.int32), 4)
+    ticket = StorageReservation((BlockRange(0, 1),))
+    leases = [StorageLease(i, 10 + i, ticket) for i in range(3)]
+    ids = torch.arange(3)
+    state.prepare(leases)
+    with state.forward(ids, allow_partial=True):
+        state.success[1] = False
+        state.errors[1, 0] = 2
+    assert len(state.failures) == 1
+    row, message = state.failures[0]
+    assert row == 1 and "slot 1, generation 11" in message
+    assert state.success.tolist() == [True, False, True]
+    assert not state.batch_size
+    state.prepare([leases[0], leases[2]])
+    with state.forward(ids[[0, 2]], allow_partial=True):
+        assert state.success[:2].all()
+    assert state.failures == ()
+    state.prepare(leases)
+    with pytest.raises(HiSparseDecodeError):
+        with state.forward(ids, allow_partial=True):
+            state.success.zero_()
+    assert len(state.failures) == 3
+
+
+def test_decode_capture_workspace_has_no_live_leases_and_clears_padding():
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode
+
+    state = HiSparseDecode(torch.empty((4, 4), dtype=torch.int32), 4)
+    ticket = StorageReservation((BlockRange(0, 1),))
+    leases = [StorageLease(i, i + 1, ticket) for i in range(4)]
+    state.prepare_capture(4)
+    addresses = state.identities.data_ptr(), state.success.data_ptr()
+    with state.capture(4):
+        assert state.batch_size == 4
+        assert state.identities.eq(-1).all()
+        assert not state.success.any()
+    assert state.batch_size == 0
+    state.prepare(leases)
+    with pytest.raises(RuntimeError, match="pending batch"):
+        state.prepare_capture(4)
+    with state.forward(torch.arange(4)):
+        assert state.success.all()
+    state.prepare([leases[2]])
+    with state.forward(torch.tensor([2])):
+        assert state.identities[:, 0].tolist() == [2, 3]
+        assert state.identities[:, 1:].eq(-1).all()
+        assert state.success.tolist() == [True, False, False, False]
+    assert addresses == (state.identities.data_ptr(), state.success.data_ptr())
+
+
+def test_direct_workspace_budget_covers_fixed_io_and_tail():
+    from sglang.srt.mem_cache.hisparse.storage import direct_workspace_bytes
+
+    for row_bytes, span, tail in ((584, 1, 1), (4097, 2, 0)):
+        rows, width, hot, layers = 129, 2048, 4096, 12
+        budget = direct_workspace_bytes(rows, width, hot, row_bytes, layers)
+        io = rows * (width * span + tail) * (4096 + 96)
+        assert budget >= io + rows * layers * (4096 * tail + 48)
+        assert direct_workspace_bytes(rows + 1, width, hot, row_bytes, layers) > budget
 
 
 if __name__ == "__main__":

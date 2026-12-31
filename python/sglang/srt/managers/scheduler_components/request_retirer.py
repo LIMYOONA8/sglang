@@ -119,6 +119,11 @@ class RequestRetirer:
         # HiSparse clears its mapping of the row before the row is freed.
         if req.kv.holds_kv and self.hisparse_coordinator is not None:
             self.hisparse_coordinator.release_request(req)
+        elif self.hisparse_coordinator is not None:
+            # Direct storage is reserved before the first device row exists.
+            backup = self.hisparse_coordinator.direct_backup
+            if backup is not None:
+                backup.cancel_request(req)
         if holds_kv_resources(req):
             release_kv_cache(req, self.tree_cache, checkpoint=checkpoint)
 

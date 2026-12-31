@@ -16,6 +16,33 @@ from sglang.test.ci.ci_register import register_cpu_ci
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
 
+def test_storage_selection_is_explicit_and_preserves_attention_options():
+    assert MFlashKVConfig.from_storage({}) is None
+    assert MFlashKVConfig.from_storage({"storage": {"backend": "host"}}) is None
+    storage = dict(
+        backend="mflashkv", source_dir="src", qid=1, first_block=0, block_count=4
+    )
+    extra = {"storage": storage.copy(), "backend": "flashattention"}
+    config = MFlashKVConfig.from_storage(extra)
+    assert config.block_count == 4 and config.first_block == 0
+    assert extra == {"storage": storage, "backend": "flashattention"}
+    for invalid in (
+        None,
+        {},
+        {"backend": "mflashkv"},
+        {"backend": "host", "qid": 1},
+        dict(storage, backend="unknown"),
+        dict(storage, block_count="4"),
+        dict(storage, first_block=True),
+        dict(storage, block_counts=4),
+    ):
+        with pytest.raises(ValueError):
+            MFlashKVConfig.from_storage({"storage": invalid})
+    for key in ("ssd", "refill_backend"):
+        with pytest.raises(ValueError, match="Conflicting"):
+            MFlashKVConfig.from_storage({"storage": storage, key: {}})
+
+
 def test_local_range_must_be_explicit_and_fit_signed_block_ids():
     # A zero length would give the native link the rest of the namespace.
     limit = 2**63
@@ -41,12 +68,44 @@ def link(monkeypatch):
     stream = Mock(device=torch.device("cpu"))
     monkeypatch.setattr(torch.version, "cuda", "12.9")
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device=None: stream)
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: stream)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "device", nullcontext)
     monkeypatch.setattr(torch.cuda, "stream", nullcontext)
     config = MFlashKVConfig(source_dir="src", qid=1, first_block=2, block_count=4)
     return MFlashKVRuntime(config, capacity=3), native
+
+
+def test_local_workspace_and_startup_cleanup(link, monkeypatch):
+    from sglang.srt.mem_cache.hisparse import backup
+    from sglang.srt.mem_cache.hisparse.storage import HiSparseLayerLayout
+
+    rt, native = link
+    pool = SimpleNamespace(layer_num=2)
+    layers = tuple(
+        HiSparseLayerLayout(i, (torch.empty((1, 8, w), dtype=torch.uint8),))
+        for i, w in enumerate((584, 4097))
+    )
+    monkeypatch.setattr(backup, "describe_hisparse_pool", lambda _: layers)
+    open_local = backup.HiSparseBackup.open_local
+    with pytest.raises(ValueError, match="geometry"):
+        open_local(rt.config, pool, 2, 4, 4)
+    native.open_link.assert_not_called()
+    session = open_local(rt.config, pool, 2, 4, 1)
+    assert session.runtime.capacity == 16
+    assert session.tails[0].shape == (2, 4096) and session.tails[1] is None
+    session.runtime.close()
+    native.close_link.assert_called_once()
+    with pytest.raises(ValueError):
+        open_local(rt.config, pool, 2, 0, 1)
+    assert native.open_link.call_count == 1
+    monkeypatch.setattr(
+        backup, "HiSparseStorageAllocator", Mock(side_effect=MemoryError)
+    )
+    with pytest.raises(MemoryError):
+        open_local(rt.config, pool, 2, 4, 1)
+    assert native.close_link.call_count == 2
 
 
 def test_submission_order_and_close_retry(link, monkeypatch):

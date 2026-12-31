@@ -221,6 +221,9 @@ class GenerationBatchResult:
     skipped_output_comm: bool = False
     # Requests whose external-linker load failed on this or an earlier PP stage.
     pp_failed_load_rids: tuple[str, ...] = ()
+    # A Direct decode failed before sampling; no tokens were produced.
+    hisparse_decode_error: Optional[str] = None
+    hisparse_failed_rows: tuple[tuple[int, str], ...] = ()
 
     # For output processing
     extend_input_len_per_req: Optional[List[int]] = None

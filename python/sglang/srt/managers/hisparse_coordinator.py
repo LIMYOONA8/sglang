@@ -4,6 +4,7 @@ import logging
 import weakref
 from typing import (
     TYPE_CHECKING,
+    Callable,
     Dict,
     List,
     NamedTuple,
@@ -75,8 +76,12 @@ from sglang.srt.mem_cache.pool_host.mla import MLATokenToKVPoolHost
 from sglang.srt.runtime_context import get_parallel
 
 if TYPE_CHECKING:
-    from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState
+    from sglang.kernels.ops.kvcache.hisparse import HiSparseSpecState, HiSparseSwapPlan
     from sglang.srt.managers.schedule_batch import ScheduleBatch
+    from sglang.srt.mem_cache.hisparse.backup import HiSparseBackup
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode
+    from sglang.srt.mem_cache.hisparse.runtime import MFlashKVConfig
+    from sglang.srt.mem_cache.hisparse.storage import StorageLease
 
 device_module = get_device_module()
 
@@ -590,6 +595,9 @@ class HiSparseSpecSwapManager:
 
 
 class HiSparseCoordinator:
+    direct_backup: Optional[HiSparseBackup] = None
+    direct_decode: Optional[HiSparseDecode] = None
+
     def __init__(
         self,
         req_to_token_pool: ReqToTokenPool,
@@ -605,6 +613,8 @@ class HiSparseCoordinator:
         swap_in_block_size: int = 960,
         shared_index_layers: Optional[List[bool]] = None,
         num_draft_tokens: int = 0,
+        direct_backup: Optional[HiSparseBackup] = None,
+        storage_config: Optional[MFlashKVConfig] = None,
     ):
         self.req_to_token_pool = req_to_token_pool
         self.token_to_kv_pool_allocator = token_to_kv_pool_allocator
@@ -629,7 +639,25 @@ class HiSparseCoordinator:
         )
         self.is_m3_hisparse = isinstance(kvcache, MiniMaxSparseKVPool)
         self.mem_pool_device = self.token_to_kv_pool_allocator.get_hisparse_kvcache()
-        if self.is_dsv4_hisparse:
+        direct = direct_backup is not None or storage_config is not None
+        if self.is_m3_hisparse:
+            assert self.mem_pool_device.head_num == 1, (
+                "HiSparse block attention requires one KV head per TP rank."
+            )
+        if not self.is_dsv4_hisparse and not self.is_m3_hisparse:
+            tail_slots = self.mem_pool_device.index_kpool - 1
+            if tail_slots and _is_xpu:
+                raise ValueError(
+                    "HiSparse KPool tail columns are not supported on XPU yet."
+                )
+            self.top_k += tail_slots
+            if self.device_buffer_size < self.top_k:
+                raise ValueError(
+                    "HiSparse device_buffer_size must cover top-k and tail columns."
+                )
+        if direct:
+            self.mem_pool_host = None
+        elif self.is_dsv4_hisparse:
             page_size = self.mem_pool_device.page_size
             num_host_pages = (
                 self.token_to_kv_pool_allocator.size_full // self.compress_ratio
@@ -653,11 +681,6 @@ class HiSparseCoordinator:
                 self.token_to_kv_pool_allocator, HiSparseTokenToKVPoolAllocator
             )
             if self.is_m3_hisparse:
-                assert self.mem_pool_device.head_num == 1, (
-                    "MiniMax M3 HiSparse requires one KV head per TP rank, "
-                    f"got {self.mem_pool_device.head_num}. Increase the "
-                    "tensor-parallel size."
-                )
                 self.mem_pool_host = HiSparseMHATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
@@ -672,16 +695,6 @@ class HiSparseCoordinator:
                 )
                 self.item_size_bytes = self.mem_pool_device.bytes_per_token_k
             else:
-                tail_slots = self.mem_pool_device.index_kpool - 1
-                if tail_slots and _is_xpu:
-                    raise ValueError(
-                        "HiSparse KPool tail columns are not supported on XPU yet."
-                    )
-                self.top_k += tail_slots
-                if self.device_buffer_size < self.top_k:
-                    raise ValueError(
-                        "HiSparse device_buffer_size must cover top-k and tail columns."
-                    )
                 self.mem_pool_host = MLATokenToKVPoolHost(
                     buffer_info=self.mem_pool_device.get_device_pool_infos()[
                         0
@@ -729,18 +742,18 @@ class HiSparseCoordinator:
         self.req_device_buffer_size = torch.zeros(
             max_num_req_slots, dtype=torch.int64, device="cpu"
         )
-        self.req_to_host_pool = torch.full(
-            (max_num_req_slots, max_compressed_context_len + self.page_size),
-            -1,
-            dtype=torch.int64,
-            device=device,
-        )
-        self.req_to_host_pool_allocated_len = torch.zeros(
-            max_num_req_slots, dtype=torch.int64, device="cpu"
-        )
-
-        self.write_staging_stream = device_module.Stream()
-        self.decode_backup_stream = device_module.Stream()
+        if not direct:
+            self.req_to_host_pool = torch.full(
+                (max_num_req_slots, max_compressed_context_len + self.page_size),
+                -1,
+                dtype=torch.int64,
+                device=device,
+            )
+            self.req_to_host_pool_allocated_len = torch.zeros(
+                max_num_req_slots, dtype=torch.int64, device="cpu"
+            )
+            self.write_staging_stream = device_module.Stream()
+            self.decode_backup_stream = device_module.Stream()
         self.ack_staging_queue = IndexedReqList(
             ListKind.HISPARSE_STAGING, req_of=lambda x: x.req
         )
@@ -750,6 +763,23 @@ class HiSparseCoordinator:
 
         self.tp_group = tp_group
         self.tp_world_size = torch.distributed.get_world_size(group=self.tp_group)
+        if direct:
+            if (
+                self.tp_world_size != 1
+                or num_draft_tokens
+                or any(shared_index_layers or ())
+                or self.skip_io
+                or not 0 < self.device_buffer_size <= 32768
+                or not 32 <= swap_in_block_size <= 1024
+                or swap_in_block_size % 32
+                or (direct_backup is not None and storage_config is not None)
+                or (
+                    direct_backup is not None
+                    and direct_backup.compress_ratio != self.compress_ratio
+                )
+            ):
+                raise ValueError("Unsupported HiSparse Direct backup configuration")
+            self.direct_backup = direct_backup
 
         # initialize data structures for swap-in kernel
         layer_num = self.mem_pool_device.layer_num
@@ -804,6 +834,12 @@ class HiSparseCoordinator:
         # Scalar tensor: number of real (non-padded) requests in the batch.
         # Updated before each graph replay so padded blocks early-return.
         self.num_real_reqs = torch.zeros(1, dtype=torch.int32, device=device)
+        if direct:
+            from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode
+
+            self.direct_decode = HiSparseDecode(
+                self.top_k_device_locs_buffer, self.device_buffer_size
+            )
 
         # CPU flag: True means "skip backup on the next decode step" because
         # staging already backed up all prefill tokens.  Cleared after one step.
@@ -814,6 +850,16 @@ class HiSparseCoordinator:
             layer_num=layer_num,
             max_num_req_slots=max_num_req_slots,
         )
+        if storage_config is not None:
+            from sglang.srt.mem_cache.hisparse.backup import HiSparseBackup
+
+            self.direct_backup = HiSparseBackup.open_local(
+                storage_config,
+                self.mem_pool_device,
+                max_num_req_slots,
+                swap_output_width,
+                self.compress_ratio,
+            )
 
     def _init_shared_index_prefetch(
         self,
@@ -889,6 +935,15 @@ class HiSparseCoordinator:
     def destroy(self) -> None:
         # Drain in-flight transfers so the buffer is idle, then unregister it.
         # See HostKVCache.destroy for why the explicit unregister matters.
+        if self.direct_backup is not None:
+            backup = self.direct_backup
+            if self.decode_producer_stream is not None:
+                backup.stream.wait_stream(self.decode_producer_stream)
+            with device_module.stream(backup.stream):
+                backup.storage.drain()
+                backup.stream.synchronize()
+                backup.runtime.close()
+            return
         self.write_staging_stream.synchronize()
         self.decode_backup_stream.synchronize()
         if self.enable_prefetch:
@@ -900,8 +955,10 @@ class HiSparseCoordinator:
         device_allocator = self.token_to_kv_pool_allocator.hisparse_attn_allocator
         device_capacity = device_allocator.size
         device_tokens = device_capacity - device_allocator.available_size()
-        host_capacity = self.mem_pool_host.size
-        host_tokens = host_capacity - self.mem_pool_host.available_size()
+        host_capacity = host_tokens = 0
+        if self.mem_pool_host is not None:
+            host_capacity = self.mem_pool_host.size
+            host_tokens = host_capacity - self.mem_pool_host.available_size()
         return HiSparseTokenStats(
             device_tokens=device_tokens,
             device_token_usage=(
@@ -913,17 +970,93 @@ class HiSparseCoordinator:
             ),
         )
 
-    def admit_request_into_staging(self, req: Req) -> None:
-        """Start the host copy of a prefilled request and move it into staging."""
-        req.hisparse_staging = True
-
+    def _prefill_device_slots(
+        self, req_pool_idx: int, start: int, end: int
+    ) -> torch.Tensor:
         full_kv_indices = self.req_to_token_pool.req_to_token[
-            req.kv.req_pool_idx, : req.extend_end
+            req_pool_idx, start:end
         ].to(dtype=torch.int64, copy=True)
-        device_indices = (
-            self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
-                full_kv_indices
-            )
+        return self.mem_pool_device.translate_loc_from_full_to_hisparse_device(
+            full_kv_indices
+        )
+
+    def backup_direct_prefill(
+        self, backup: HiSparseBackup, lease: StorageLease, extend_end: int
+    ) -> None:
+        """Queue only newly completed rows on the link's stream after prefill."""
+        if backup.compress_ratio != self.compress_ratio:
+            raise ValueError("Mismatched HiSparse compression ratio")
+        if not 0 <= extend_end <= self.req_to_token_pool.req_to_token.size(1):
+            raise ValueError("Invalid HiSparse prefill length")
+        start = backup.queued_rows(lease)
+        end = extend_end // self.compress_ratio
+        if end <= start:
+            return
+        slots = self._prefill_device_slots(
+            lease.req_pool_idx, start * self.compress_ratio, end * self.compress_ratio
+        )
+        if slots.numel() != end - start:
+            raise ValueError("Unexpected number of compressed HiSparse rows")
+        # The allocator uses zero for an unmapped location. Make the pack
+        # kernel reject it instead of treating the padding row as valid KV.
+        backup.append(lease, start, slots.masked_fill(slots == 0, -1))
+
+    def backup_direct_decode(
+        self,
+        backup: HiSparseBackup,
+        leases: List[StorageLease],
+        seq_lens_cpu: torch.Tensor,
+    ) -> None:
+        """Save the previous row before remapping the reserved decode slot.
+
+        Leases are in real batch order. The append cursor also skips the first
+        decode after staging without consuming another generation's skip flag.
+        """
+        if (
+            backup.compress_ratio != self.compress_ratio
+            or seq_lens_cpu.device.type != "cpu"
+            or seq_lens_cpu.dtype not in (torch.int32, torch.int64)
+            or seq_lens_cpu.shape != (len(leases),)
+            or len({lease.req_pool_idx for lease in leases}) != len(leases)
+        ):
+            raise ValueError("Invalid HiSparse decode backup batch")
+        pending = []
+        for lease, length in zip(leases, seq_lens_cpu.tolist()):
+            cursor = backup.queued_rows(lease)
+            rows, partial = divmod(length - 1, self.compress_ratio)
+            if rows != cursor and (partial or rows != cursor + 1):
+                raise ValueError("Unexpected HiSparse decode backup position")
+            if rows > cursor:
+                pending.append((lease, cursor))
+        if not pending:
+            return
+        if self.decode_producer_stream is not None:
+            device_module.current_stream().wait_stream(self.decode_producer_stream)
+        for lease, row in pending:
+            pos = min(row, self.device_buffer_size)
+            slots = self.req_to_device_buffer[lease.req_pool_idx, pos : pos + 1]
+            backup.append(lease, row, slots.masked_fill(slots == 0, -1))
+
+    def admit_request_into_staging(self, req: Req) -> None:
+        """Start backing up a prefilled request and move it into staging."""
+        req.hisparse_staging = True
+        backup = self.direct_backup
+        if backup is not None:
+            start_event = device_module.Event()
+            finish_event = device_module.Event()
+            start_event.record()
+            with device_module.stream(backup.stream):
+                start_event.wait(backup.stream)
+                if self.decode_producer_stream is not None:
+                    backup.stream.wait_stream(self.decode_producer_stream)
+                lease = backup.bind_request(req)
+                self.backup_direct_prefill(backup, lease, req.extend_end)
+                backup.stage_result(lease, req.extend_end // self.compress_ratio)
+                finish_event.record()
+            move([HiSparseAct(start_event, finish_event, req)], self.ack_staging_queue)
+            return
+        device_indices = self._prefill_device_slots(
+            req.kv.req_pool_idx, 0, req.extend_end
         )
 
         prefill_len = len(device_indices)
@@ -1139,9 +1272,10 @@ class HiSparseCoordinator:
     def request_lists(self) -> Dict[ListKind, ReqList]:
         return {ListKind.HISPARSE_STAGING: self.ack_staging_queue}
 
-    def move_ready_reqs(self, dst: ReqList) -> List[Req]:
-        """Move the staged requests whose host copy has landed into `dst`, and
-        return them."""
+    def move_ready_reqs(
+        self, dst: ReqList, *, on_failure: Optional[Callable] = None
+    ) -> List[Req]:
+        """Move only successfully backed up requests into the decode list."""
         ready_reqs: List[Req] = []
         if len(self.ack_staging_queue) == 0:
             return ready_reqs
@@ -1161,8 +1295,23 @@ class HiSparseCoordinator:
                 group=self.tp_group,
             )
         finish_count = int(queue_size.item())
-        move([req for _, _, req in staged[:finish_count]], dst)
-        for _, _, req in staged[:finish_count]:
+        finished = [req for _, _, req in staged[:finish_count]]
+        if self.direct_backup is not None:
+            if finished:
+                with device_module.stream(self.direct_backup.stream):
+                    self.direct_backup.check_link_health()
+            successful = []
+            for req in finished:
+                lease = self.direct_backup.request_lease(req)
+                if self.direct_backup.staged[lease.req_pool_idx].item():
+                    successful.append(req)
+                elif on_failure is None:
+                    raise RuntimeError("HiSparse prefill backup failed")
+                else:
+                    on_failure(req, message="HiSparse prefill backup failed.")
+            finished = successful
+        move(finished, dst)
+        for req in finished:
             # prepare device buffer and update req
             self.alloc_device_buffer(req)
             self._skip_first_backup[req.kv.req_pool_idx] = True
@@ -1201,10 +1350,29 @@ class HiSparseCoordinator:
         req_pool_indices: torch.Tensor,
         seq_lens_cpu: torch.Tensor,
         req_pool_indices_cpu: torch.Tensor,
+        reqs: Optional[List[Req]] = None,
     ) -> None:
-        self._eager_backup_previous_token(
-            seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
-        )
+        backup = self.direct_backup
+        if backup is None:
+            self._eager_backup_previous_token(
+                seq_lens, req_pool_indices, seq_lens_cpu, req_pool_indices_cpu
+            )
+        else:
+            if reqs is None:
+                raise ValueError("HiSparse Direct requires the live decode requests")
+            leases = [backup.request_lease(req) for req in reqs]
+            if [
+                lease.req_pool_idx for lease in leases
+            ] != req_pool_indices_cpu.tolist():
+                raise ValueError("HiSparse decode request order changed")
+            schedule_stream = device_module.current_stream()
+            with device_module.stream(backup.stream):
+                backup.stream.wait_stream(schedule_stream)
+                self.backup_direct_decode(backup, leases, seq_lens_cpu)
+                self._backup_done_event.record()
+            self._backup_done_event.wait(schedule_stream)
+            self._has_pending_backup = True
+            self.direct_decode.prepare(leases)
 
         if not self.is_dsv4_hisparse:
             # Grow device buffers if needed and resolve the latest-token slot.
@@ -1368,7 +1536,8 @@ class HiSparseCoordinator:
     def _release_staging(self, req: Req) -> None:
         """Free a staged request's host + device resources."""
         # Wait for any in-flight staging DMA to complete before freeing
-        self.write_staging_stream.synchronize()
+        if self.direct_backup is None:
+            self.write_staging_stream.synchronize()
 
         prefill_len = req.extend_end
         allocated_locs = self.req_to_token_pool.req_to_token[
@@ -1376,22 +1545,37 @@ class HiSparseCoordinator:
         ]
         self.token_to_kv_pool_allocator.free_hisparse(allocated_locs)
 
-        # Free host memory that was allocated during admit_request_into_staging
-        host_indices = self.mem_pool_host.allocated_host_indices(
-            self.req_to_host_pool,
-            req.kv.req_pool_idx,
-            self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
-        )
-        if host_indices.numel() > 0:
-            self.mem_pool_host.free(host_indices)
-        self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
-        self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
+        self._free_host_slots(req.kv.req_pool_idx)
         self._skip_first_backup[req.kv.req_pool_idx] = False
         self.spec_swap.free_unrotated_scratch(req.kv.req_pool_idx)
         req.hisparse_staging = False
 
+    def _free_host_slots(self, slot: int) -> None:
+        if self.direct_backup is not None:
+            return
+        host_indices = self.mem_pool_host.allocated_host_indices(
+            self.req_to_host_pool, slot, self.req_to_host_pool_allocated_len[slot]
+        )
+        if host_indices.numel() > 0:
+            self.mem_pool_host.free(host_indices)
+        self.req_to_host_pool[slot, :] = -1
+        self.req_to_host_pool_allocated_len[slot] = 0
+
     def release_request(self, req: Req):
         """Free what a request holds here, whether finished, aborted or retracted."""
+        if self.direct_backup is not None:
+            backup = self.direct_backup
+            if self.direct_decode is not None:
+                lease = backup.bound_lease(req)
+                if lease is not None:
+                    self.direct_decode.cancel(lease)
+            done = device_module.Event()
+            with device_module.stream(backup.stream):
+                if self.decode_producer_stream is not None:
+                    backup.stream.wait_stream(self.decode_producer_stream)
+                done.record()
+                backup.release_request(req, [done])
+            done.wait(device_module.current_stream())
         if req.hisparse_staging:
             self._release_staging(req)
             return
@@ -1441,24 +1625,120 @@ class HiSparseCoordinator:
             # owned by release_kv_cache; only release our separate workspace.
             self.spec_swap.free_unrotated_scratch(req_pool_idx)
 
-        host_indices = self.mem_pool_host.allocated_host_indices(
-            self.req_to_host_pool,
-            req.kv.req_pool_idx,
-            self.req_to_host_pool_allocated_len[req.kv.req_pool_idx],
-        )
-        if host_indices.numel() > 0:
-            self.mem_pool_host.free(host_indices)
+        self._free_host_slots(req_pool_idx)
 
         # clear req info
         self.req_device_buffer_tokens[:, req.kv.req_pool_idx, :] = -1
         self.req_device_buffer_token_locs[:, req.kv.req_pool_idx, :] = -1
         self.req_to_device_buffer[req.kv.req_pool_idx, :] = 0
         self.req_device_buffer_size[req.kv.req_pool_idx] = 0
-        self.req_to_host_pool[req.kv.req_pool_idx, :] = -1
-        self.req_to_host_pool_allocated_len[req.kv.req_pool_idx] = 0
         self.lru_slots[:, req.kv.req_pool_idx, :].copy_(self._lru_init)
         self.spec_swap.clear_scratch(req_pool_idx)
         self._skip_first_backup[req.kv.req_pool_idx] = False
+
+    def _swap_direct_layer(
+        self,
+        req_pool_indices: torch.Tensor,
+        seq_lens: torch.Tensor,
+        top_k: torch.Tensor,
+        pool_layer: int,
+        sparse_block_size: int = 1,
+    ) -> torch.Tensor:
+        state = self.direct_decode
+        if state is None or not state.batch_size:
+            raise RuntimeError("Direct refill requires an active decode forward")
+        n = state.batch_size
+        if (
+            req_pool_indices.shape != (n,)
+            or top_k.ndim != 2
+            or top_k.size(0) != n
+            or not 0 <= pool_layer < len(self.direct_backup.layers)
+        ):
+            raise ValueError("Invalid HiSparse Direct selection or layer")
+        plan = state.plan(top_k.size(1) * sparse_block_size)
+        producer = device_module.current_stream()
+        owner = self.direct_backup.stream
+        with device_module.stream(owner):
+            owner.wait_stream(producer)
+            try:
+                ids = state.identities[0, :n]
+                state.success[:n].logical_and_(ids == req_pool_indices)
+                return self.swap_in_direct(
+                    pool_layer=pool_layer,
+                    req_pool_indices=ids,
+                    generations=state.identities[1, :n],
+                    seq_lens=seq_lens,
+                    top_k=top_k,
+                    plan=plan,
+                    success=state.success[:n],
+                    errors=state.errors[:n],
+                    sparse_block_size=sparse_block_size,
+                )
+            finally:
+                producer.wait_stream(owner)
+
+    def swap_in_direct(
+        self,
+        *,
+        pool_layer: int,
+        req_pool_indices: torch.Tensor,
+        generations: torch.Tensor,
+        seq_lens: torch.Tensor,
+        top_k: torch.Tensor,
+        plan: HiSparseSwapPlan,
+        success: torch.Tensor,
+        errors: Optional[torch.Tensor] = None,
+        sparse_block_size: int = 1,
+    ) -> torch.Tensor:
+        """Run one layer on the link stream with a batch-owned failure mask.
+
+        Initialize success once per forward and retain it across layers. The
+        caller must suppress output for failed requests before publication.
+        """
+        from sglang.kernels.ops.kvcache.hisparse import (
+            commit_hisparse_swap_in,
+            plan_hisparse_swap_in,
+        )
+        from sglang.srt.mem_cache.hisparse.refill import refill_hisparse_rows
+
+        backup = self.direct_backup
+        if backup is None:
+            raise RuntimeError("HiSparse Direct storage is not configured")
+        if (
+            success.shape != req_pool_indices.shape
+            or success.dtype != torch.bool
+            or success.device != backup.device
+            or not success.is_contiguous()
+        ):
+            raise ValueError("Expected a contiguous HiSparse batch success mask")
+        common = dict(
+            req_pool_indices=req_pool_indices,
+            num_real_reqs=self.num_real_reqs,
+            device_buffer_tokens=self.req_device_buffer_tokens[pool_layer],
+            lru_slots=self.lru_slots[pool_layer],
+            plan=plan,
+        )
+        plan_hisparse_swap_in(
+            top_k=top_k,
+            device_buffer_locs=self.req_device_buffer_token_locs[pool_layer],
+            seq_lens=seq_lens,
+            sparse_block_size=sparse_block_size,
+            block_size=self.swap_in_block_size,
+            **common,
+        )
+        ok = refill_hisparse_rows(
+            backup,
+            pool_layer,
+            req_pool_indices,
+            generations,
+            self.num_real_reqs,
+            plan,
+            prior_success=success,
+            errors=errors,
+        )
+        success.logical_and_(ok)
+        commit_hisparse_swap_in(success=success, **common)
+        return plan.top_k_device_locs.masked_fill_(~success[:, None], -1)
 
     def _run_swap_in_kernel(
         self,
@@ -1532,6 +1812,14 @@ class HiSparseCoordinator:
         layer_id: int,
         sparse_block_size: int,
     ) -> torch.Tensor:
+        if self.direct_backup is not None:
+            return self._swap_direct_layer(
+                req_pool_indices,
+                seq_lens,
+                top_k_blocks,
+                layer_id - self.mem_pool_device.start_layer,
+                sparse_block_size,
+            )
         assert self.is_m3_hisparse
         num_reqs = req_pool_indices.size(0)
         num_selected_tokens = top_k_blocks.size(1) * sparse_block_size
@@ -1594,6 +1882,10 @@ class HiSparseCoordinator:
         """
         if self._pool_layer_index is not None:
             layer_id = self._pool_layer_index[layer_id]
+        if self.direct_backup is not None:
+            return self._swap_direct_layer(
+                req_pool_indices, compressed_seq_lens, top_k_result, layer_id
+            )
         if not self.enable_prefetch:
             return self._run_swap_in_kernel(
                 req_pool_indices,

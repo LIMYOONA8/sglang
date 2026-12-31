@@ -1383,6 +1383,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
                 self.req_pool_indices,
                 self.seq_lens_cpu,
                 self.req_pool_indices_cpu,
+                reqs=self.reqs,
             )
 
         self.decode_tracking, self.state_track_metadata = prepare_decode_tracking(self)

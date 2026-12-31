@@ -4160,6 +4160,72 @@ class KVCacheConfigurator:
             return replayed, None
         available_bytes = self._profile_available_bytes(pre_model_load_memory)
         config = self.config_from_budget(available_bytes)
+        direct_max_reqs = None
+        if get_memory().enable_hisparse and not self.is_draft_worker:
+            from sglang.srt.mem_cache.sparsity import parse_hisparse_config
+
+            sparse = parse_hisparse_config()
+            if "storage" in sparse.sparse_extra_config:
+                from sglang.srt.mem_cache.hisparse.runtime import MFlashKVConfig
+                from sglang.srt.mem_cache.hisparse.storage import direct_workspace_bytes
+
+                if MFlashKVConfig.from_storage(sparse.sparse_extra_config) is not None:
+                    if get_memory().enable_unified_memory:
+                        raise ValueError(
+                            "HiSparse Direct requires the native HiSparse pool"
+                        )
+                    direct_max_reqs = self.resolve_max_num_reqs(
+                        config.max_total_num_tokens
+                    )
+                    mc = self.model_config
+                    width = getattr(mc.hf_text_config, "index_topk", sparse.top_k)
+                    if is_minimax_sparse(mc.hf_config):
+                        heads = mc.get_num_kv_heads(
+                            get_parallel().attn_tp_size, get_parallel().attn_dcp_size
+                        )
+                        if heads != 1:
+                            raise ValueError(
+                                "HiSparse block attention requires one KV head per TP rank"
+                            )
+                        row_bytes = (
+                            2 * heads * mc.head_dim * self.kv_cache_dtype.itemsize
+                        )
+                        width = sparse.device_buffer_size
+                    elif is_deepseek_v4(mc.hf_config):
+                        from sglang.kernels.ops.attention.dsv4.kv_layout import KVLayout
+
+                        row_bytes = KVLayout.V4.bytes_per_token
+                    else:
+                        row_bytes = (
+                            calculate_mla_kv_cache_dim(
+                                model_config=mc, kv_cache_dtype=self.kv_cache_dtype
+                            )
+                            * self.kv_cache_dtype.itemsize
+                        )
+                        width += get_dsa_index_kpool(mc.hf_config) - 1
+                    rows = (
+                        self._req_pool_rows(direct_max_reqs)
+                        + (self._req_pool_pre_alloc_size() or 0)
+                        + 1
+                    )
+                    reserve_bytes = direct_workspace_bytes(
+                        rows,
+                        width,
+                        sparse.device_buffer_size,
+                        row_bytes,
+                        self.layer_info.num_effective_layers,
+                    )
+                    if reserve_bytes >= available_bytes:
+                        raise ValueError(
+                            "HiSparse Direct workspace exceeds the KV memory budget; "
+                            "reduce --max-running-requests or the selection width"
+                        )
+                    logger.info(
+                        "HiSparse Direct fixed workspace reserve %.3f GiB",
+                        reserve_bytes / (1 << 30),
+                    )
+                    available_bytes -= reserve_bytes
+                    config = self.config_from_budget(available_bytes)
         if get_memory().enable_unified_memory and not self.is_draft_worker:
             config.mem_fraction_static = get_schedule().mem_fraction_static
             get_foundry_adapter().record_memory_pool_config(config)
@@ -4167,6 +4233,10 @@ class KVCacheConfigurator:
         config.max_running_requests = self.resolve_max_num_reqs(
             config.max_total_num_tokens
         )
+        if direct_max_reqs is not None:
+            config.max_running_requests = min(
+                config.max_running_requests, direct_max_reqs
+            )
         budget = self.sparse_kv_budget_plan
         if budget is not None:
             prealloc_rows = self._req_pool_pre_alloc_size() or 0

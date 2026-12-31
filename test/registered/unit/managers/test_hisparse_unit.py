@@ -11,7 +11,7 @@ import os
 import unittest
 from array import array
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -712,6 +712,114 @@ class TestHiSparseUnit(unittest.TestCase):
     # ==================================================================
     # Test: Staging (PD Colocate) path
     # ==================================================================
+    @unittest.skipUnless(is_cuda(), "Direct storage requires CUDA")
+    def test_direct_init_omits_host_history(self):
+        from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+        from sglang.srt.mem_cache.hisparse.runtime import (
+            MFlashKVConfig,
+            MFlashKVRuntime,
+        )
+
+        def open_mock(runtime):
+            runtime._stream = torch.cuda.current_stream()
+            runtime.pages = torch.empty(
+                (runtime.capacity, 4096), dtype=torch.uint8, device=DEVICE
+            )
+            runtime.blocks = runtime.pages.new_empty(
+                runtime.capacity, dtype=torch.int64
+            )
+            runtime.count = runtime.pages.new_zeros(1, dtype=torch.int32)
+
+        config = MFlashKVConfig(
+            source_dir="unused", first_block=0, block_count=4096, qid=1
+        )
+        with (
+            patch.object(MFlashKVRuntime, "open", open_mock),
+            patch.object(MFlashKVRuntime, "close") as close,
+        ):
+            coord = HiSparseCoordinator(
+                req_to_token_pool=self.req_to_token_pool,
+                token_to_kv_pool_allocator=self.allocator,
+                top_k=TOP_K,
+                device_buffer_size=DEVICE_BUFFER_SIZE,
+                device=DEVICE,
+                tp_group=self.tp_group,
+                storage_config=config,
+            )
+            try:
+                self.assertIsNone(coord.mem_pool_host)
+                self.assertFalse(hasattr(coord, "req_to_host_pool"))
+                self.assertFalse(hasattr(coord, "req_to_host_pool_allocated_len"))
+                self.assertEqual(len(coord.direct_backup.layers), LAYER_NUM)
+                self.assertEqual(coord.get_token_stats().host_tokens, 0)
+                self.assertIsNotNone(self.coordinator.mem_pool_host)
+            finally:
+                coord.destroy()
+            close.assert_called_once()
+
+    @unittest.skipUnless(is_cuda(), "Direct storage requires CUDA")
+    def test_direct_staging_waits_for_success_and_retires_failed_request(self):
+        from sglang.srt.mem_cache.hisparse.backup import HiSparseBackup
+        from sglang.srt.mem_cache.hisparse.storage import HiSparseLayerLayout
+
+        initial = self._get_initial_sizes()
+        stream = torch.cuda.Stream()
+        stream.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(stream):
+            # A single 4 KiB group per request. Fail the second completion.
+            reports = iter(
+                torch.tensor(
+                    [[1, -1, -1, 1, 0, 0, 0, 1], [0, 0, 1, 3, 0, 0, 0, 1]],
+                    device=DEVICE,
+                )
+            )
+            runtime = SimpleNamespace(
+                capacity=1,
+                config=SimpleNamespace(block_count=4),
+                pages=torch.empty((1, 4096), device=DEVICE, dtype=torch.uint8),
+                blocks=torch.empty(1, device=DEVICE, dtype=torch.int64),
+                count=torch.zeros(1, device=DEVICE, dtype=torch.int32),
+                enabled=torch.ones(1, device=DEVICE, dtype=torch.int32),
+                check_stream=lambda: self.assertEqual(
+                    torch.cuda.current_stream(), stream
+                ),
+                submit_write=lambda: None,
+                complete=lambda: next(reports),
+            )
+            kv = runtime.pages.new_ones((1, SIZE + PAGE_SIZE, 64))
+            backup = HiSparseBackup(
+                [HiSparseLayerLayout(0, (kv,))], runtime, MAX_NUM_REQS + 1
+            )
+        self.coordinator.direct_backup = backup
+        self.addCleanup(setattr, self.coordinator, "direct_backup", None)
+        running = KeyedReqList(ListKind.DECODING)
+        requests = [_make_req(rid, list(range(64))) for rid in ("ok", "fail")]
+        locs = {}
+        for req in requests:
+            req.sampling_params = SimpleNamespace(max_new_tokens=1)
+            self.assertTrue(backup.reserve_request(req))
+            self._alloc_req_slot(req)
+            locs[req] = self._alloc_kv(req, 64)
+            self.coordinator.admit_request_into_staging(req)
+        stream.synchronize()
+        failed = []
+
+        def abort(req, *, message):
+            failed.append(req)
+            leaving_retirer().release(req, checkpoint=False)
+            self._cleanup_req(req, locs[req])
+
+        ready = self.coordinator.move_ready_reqs(running, on_failure=abort)
+        self.assertEqual(ready, requests[:1])
+        self.assertEqual(list(running), ready)
+        self.assertEqual(failed, requests[1:])
+        self.assertFalse(self.coordinator.ack_staging_queue)
+        self._cleanup_req(ready[0], locs[ready[0]])
+        with torch.cuda.stream(stream):
+            backup.storage.drain()
+        self.assertEqual(backup.storage.available_blocks, 4)
+        self._assert_sizes_restored(initial, "direct_staging")
+
     def test_request_lifecycle_staging_path(self):
         """prefill -> staging DMA -> move_ready -> swap-in -> finish."""
         initial = self._get_initial_sizes()

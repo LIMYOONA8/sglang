@@ -18,6 +18,21 @@ def _required_blocks(rows: int, width: int) -> int:
     return blocks
 
 
+def direct_workspace_bytes(
+    request_rows: int, selection_width: int, hot_size: int, row_bytes: int, layers: int
+) -> int:
+    """Conservative fixed device allocation bound, excluding graph temporaries."""
+    span = _required_blocks(1, row_bytes)
+    pages = selection_width * span + int(row_bytes <= 2048)
+    # Page, block ID, native IO request and completion record.
+    io_bytes = pages * (4096 + 8 + 24 + 64)
+    # Open group, storage mapping and status per local layer.
+    layer_bytes = layers * (4096 * int(row_bytes <= 2048) + 6 * 8)
+    # Decode plan, identities, success/error and backup status.
+    plan_bytes = selection_width * (8 + 4 + 2) + hot_size * 2 + 4 + 16 + 1 + 72
+    return request_rows * (io_bytes + layer_bytes + plan_bytes + 81) + 4096
+
+
 @dataclass(frozen=True, eq=False)
 class HiSparseLayerLayout:
     """Zero-copy uint8 segments in storage order, indexed by [page, slot, byte].
@@ -419,11 +434,18 @@ class HiSparseStorageAllocator:
 
     def drain(self) -> None:
         """Wait for retired leases at shutdown. Keep ownership on event failure."""
-        for slot, (lease, events) in list(self._retiring.items()):
-            for event in events:
-                event.synchronize()
-            self._release_lease(lease)
-            del self._retiring[slot]
+        for slot in list(self._retiring):
+            self.wait_for_slot(slot)
+
+    def wait_for_slot(self, slot: int) -> None:
+        """Wait only if the request pool has recycled a still-retiring slot."""
+        if slot not in self._retiring:
+            return
+        lease, events = self._retiring[slot]
+        for event in events:
+            event.synchronize()
+        self._release_lease(lease)
+        del self._retiring[slot]
 
     def _release_lease(self, lease: StorageLease) -> None:
         if self.mapping is not None:

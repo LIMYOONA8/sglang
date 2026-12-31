@@ -1,11 +1,16 @@
 """HiSparse CUDA storage mapping, with no storage driver or SSD."""
 
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
-from sglang.srt.mem_cache.hisparse.storage import HiSparseStorageAllocator
+from sglang.srt.mem_cache.hisparse.backup import HiSparseBackup
+from sglang.srt.mem_cache.hisparse.storage import (
+    HiSparseLayerLayout,
+    HiSparseStorageAllocator,
+)
 from sglang.test.ci.ci_register import register_cuda_ci
 
 register_cuda_ci(est_time=20, stage="base-b-kernel-unit", runner_config="1-gpu-small")
@@ -757,6 +762,387 @@ def test_logical_plan_storage_commit_replay():
     expected[0].fill_(11)
     assert ok.all() and store.issued.tolist() == [True, False]
     assert tags[:, 0].tolist() == [4, 4] and torch.equal(kv, expected)
+
+
+class _WriteRuntime:
+    """Two staging pages and one reusable batch report, like CUDA Local."""
+
+    def __init__(self, device):
+        self.capacity = 2
+        self.config = SimpleNamespace(block_count=64)
+        self.pages = torch.empty((2, 4096), device=device, dtype=torch.uint8)
+        self.blocks = torch.empty(2, device=device, dtype=torch.int64)
+        self.count = torch.zeros(1, device=device, dtype=torch.int32)
+        self.enabled = torch.ones_like(self.count)
+        self.report = self.blocks.new_empty(8)
+        self.data = self.pages.new_full((64, 4096), 77)
+        self.writes = self.blocks.new_zeros(64)
+        self.failed_block = -1
+        self.stream = torch.cuda.current_stream() if device.type == "cuda" else None
+
+    def check_stream(self):
+        if torch.cuda.current_stream() != self.stream:
+            raise RuntimeError("Unexpected backup stream")
+
+    def submit_write(self):
+        self.report.fill_(-1)
+        self.report[6] = 0
+
+    def complete(self):
+        n = int(self.count.item())
+        if not self.enabled.item():
+            return self.report
+        ids = self.blocks[:n]
+        self.writes[ids] += 1
+        self.data[ids] = self.pages[:n]
+        if self.failed_block in ids:
+            self.report[0] = 0
+            self.report[2] = self.failed_block
+        else:
+            self.report[0] = 1
+            self.report[6] = 0
+            self.report[7] = n
+        return self.report
+
+
+@pytest.mark.parametrize("widths", [(656,), (384, 128), (576, 8), (4097,)])
+def test_backup_incremental_windows(widths):
+    device = torch.device("cuda")
+    runtime = _WriteRuntime(device)
+    width = sum(widths)
+    group = max(1, 4096 // width)
+    span = (width + 4095) // 4096
+    n = 5 * group + 1
+    src = torch.randint(256, (1, n, width), device=device, dtype=torch.uint8)
+    layer = HiSparseLayerLayout(0, src.split(widths, dim=2))
+    backup = HiSparseBackup([layer], runtime, request_capacity=1)
+    lease = backup.bind(backup.reserve(n), 0, 1)
+    table = backup.storage.mapping.layer_args(0)[0]
+    slots = torch.arange(n - 1, -1, -1, device=device)
+    expected = src[0, slots].clone()
+    backup.append(lease, 0, slots[: group - 1])
+    assert backup.ready_rows.item() == group - 1
+    assert not runtime.writes.any()
+    # Reuse original hot slots before the first group seals.
+    src[0, slots[: group - 1]] = 0
+    backup.append(lease, group - 1, slots[group - 1 : group])
+    assert table[0, 0, 4].item() == group
+    backup.append(lease, 0, slots[: group + 1])
+    backup.append(lease, group + 1, slots[group + 1 :])
+    backup.append(lease, 0, slots)
+    sealed = n // group
+    assert backup.success.all() and table[0, 0, 4].item() == sealed * group
+    assert backup.ready_rows.item() == n
+    assert (runtime.writes[: sealed * span] == 1).all()
+    assert not runtime.writes[sealed * span :].any()
+    packed = runtime.data[: sealed * span].view(sealed, -1)
+    assert torch.equal(
+        packed[:, : group * width].reshape(-1, width), expected[: sealed * group]
+    )
+    assert not packed[:, group * width :].any()
+    if n % group:
+        assert torch.equal(backup.tails[0][0, :width], expected[-1])
+
+
+def test_backup_failure_is_sticky_across_layers():
+    device = torch.device("cuda")
+    runtime = _WriteRuntime(device)
+    src = torch.ones((1, 6, 4097), device=device, dtype=torch.uint8)
+    layers = [HiSparseLayerLayout(i, (src,)) for i in range(2)]
+    backup = HiSparseBackup(layers, runtime, request_capacity=1)
+    lease = backup.bind(backup.reserve(6), 0, 1)
+    runtime.failed_block = 3
+    backup.append(lease, 0, torch.arange(5, device=device))
+    backup.append(lease, 5, torch.tensor([5], device=device))
+    table = backup.storage.mapping.layer_args(0)[0]
+    assert table[0, :, 4].tolist() == [1, 0]
+    assert not backup.ready_rows.item()
+    assert not backup.success.item() and runtime.writes.sum().item() == 4
+    assert backup.errors[0, 0].item() == 0 and backup.errors[0, 3].item() == 3
+    assert runtime.enabled.item() == 1
+    assert backup.retire(lease, [])
+    new = backup.bind(backup.reserve(6), 0, 2)
+    backup.append(new, 0, torch.tensor([-1], device=device))
+    assert not backup.success.item() and runtime.writes.sum().item() == 4
+    assert table[0, :, 4].tolist() == [0, 0]
+
+
+class _ReadRuntime(_WriteRuntime):
+    """Record the submitted prefix and inject device-side completion faults."""
+
+    def __init__(self, device, capacity):
+        super().__init__(device)
+        self.capacity = capacity
+        self.blocks = self.blocks.new_zeros(capacity)
+        self.pages = self.pages.new_empty((capacity, 4096))
+        self.short = self.count.new_zeros(1)
+        self.fault = self.count.new_zeros(1)
+        self.reading = False
+
+    def submit_read(self):
+        self.reading = True
+        active = torch.arange(self.capacity, device=self.blocks.device) < self.count
+        ids = torch.where(active, self.blocks, 0)
+        self.pages.copy_(self.data.index_select(0, ids))
+
+    def complete(self):
+        if not self.reading:
+            return super().complete()
+        self.reading = False
+        self.report.zero_()
+        self.report[0] = 1
+        self.report[6:7].copy_(self.fault)
+        self.report[7:].copy_(self.count - self.short)
+        return self.report
+
+
+@pytest.mark.parametrize("width", [512, 584, 1152, 4097])
+def test_refill_unique_pages_and_rollback(width):
+    from sglang.srt.mem_cache.hisparse.refill import refill_hisparse_rows
+
+    device = torch.device("cuda")
+    group = max(1, 4096 // width)
+    span = (width + 4095) // 4096
+    n = 2 * group + 1
+    rt = _ReadRuntime(device, 2 * span + (2 if group > 1 else 0))
+    src = torch.randint(256, (1, 2 * n, width), dtype=torch.uint8, device=device)
+    segments = src.split((576, 8), dim=2) if width == 584 else (src,)
+    backup = HiSparseBackup([HiSparseLayerLayout(0, segments)], rt, 2)
+    for i in range(2):
+        lease = backup.bind(backup.reserve(n), i, 7)
+        backup.append(lease, 0, torch.arange(n, device=device) + i * n)
+    original = src.clone()
+    src.fill_(33)
+    ids = torch.tensor([1, 0], device=device)
+    gens = torch.full_like(ids, 7)
+    real = rt.count.new_zeros(1)
+    selected = [2 * group, 0, group - 1] if group > 1 else [1, 0, 1]
+    plan = SimpleNamespace(
+        miss_rows=torch.tensor([selected, [0, 1, 2]], device=device),
+        miss_dst=torch.arange(6, device=device, dtype=torch.int32).view(2, 3),
+        miss_count=rt.count.new_tensor([3, 1]),
+    )
+    ok = torch.empty_like(ids, dtype=torch.bool)
+
+    def step():
+        if device.type == "cuda":
+            rt.stream = torch.cuda.current_stream()
+        ok.copy_(refill_hisparse_rows(backup, 0, ids, gens, real, plan))
+
+    graph = _capture(step)
+    real.fill_(2)
+    if group == 1:
+        # Three unique two-page rows exceed the four-page workspace.
+        graph.replay()
+        assert not ok.any() and not rt.count.item() and src.eq(33).all()
+        plan.miss_count[1] = 0
+    rt.short.fill_(1)
+    graph.replay()
+    assert ok.tolist() == [False, group == 1] and src.eq(33).all()
+    if group > 1:
+        # The first row now needs only its HBM tail; the second needs SSD.
+        plan.miss_count[0] = 1
+        graph.replay()
+        assert ok.tolist() == [True, False]
+        assert torch.equal(src[0, 0], original[0, -1])
+        assert src[0, 1:].eq(33).all()
+        src.fill_(33)
+        plan.miss_count[0] = 3
+    rt.short.zero_()
+    gens[0] = 6
+    graph.replay()
+    assert ok.tolist() == [False, True]
+    assert src[0, :3].eq(33).all()
+    assert rt.count.item() == int(group > 1)
+    gens[0] = 7
+    plan.miss_rows[0, 0] = n
+    graph.replay()
+    assert not ok[0].item() and src[0, :3].eq(33).all()
+    plan.miss_rows[0, 0] = selected[0]
+    graph.replay()
+    assert ok.all() and rt.count.item() == 2 * span
+    assert torch.equal(src[0, :3], original[0, [n + i for i in selected]])
+    if group > 1:
+        assert torch.equal(src[0, 3], original[0, 0])
+        assert rt.blocks[:2].tolist() == [3, 0]
+        real.fill_(1)
+        ids[1] = -1
+        plan.miss_count[0] = 1
+        src.fill_(33)
+        graph.replay()
+        assert ok.all() and not rt.count.item()
+        assert torch.equal(src[0, 0], original[0, -1]) and src[0, 1:].eq(33).all()
+    plan.miss_count.zero_()
+    graph.replay()
+    assert ok.all() and not rt.count.item()
+    rt.fault.fill_(1)
+    graph.replay()
+    assert not ok[0].item() and backup.link_fault.item() == 1
+    with pytest.raises(RuntimeError, match="worker must exit"):
+        backup.check_link_health()
+
+
+@pytest.mark.parametrize("block_size", [1, 2])
+def test_direct_plan_refill_commit(block_size):
+    from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode
+
+    class Selection:
+        _swap_direct_layer = HiSparseCoordinator._swap_direct_layer
+        swap_in_direct = HiSparseCoordinator.swap_in_direct
+        swap_in_selected_pages = HiSparseCoordinator.swap_in_selected_pages
+        swap_in_selected_blocks = HiSparseCoordinator.swap_in_selected_blocks
+
+    device = torch.device("cuda")
+    rt = _ReadRuntime(device, 2)
+    kv = torch.randint(256, (1, 11, 512), dtype=torch.uint8, device=device)
+    backup = HiSparseBackup([HiSparseLayerLayout(0, (kv,))], rt, 1)
+    lease = backup.bind(backup.reserve(11), 0, 9)
+    backup.append(lease, 0, torch.arange(10, device=device))
+    if device.type == "cuda":
+        # The attention caller stays on the producer stream.
+        backup.stream = rt.stream = torch.cuda.Stream()
+    rows = [4, 5, 8, 9]
+    expected = kv[0, rows].clone()
+    kv.fill_(77)
+    tags = torch.tensor([[0, 1, 2, 3, -1]], dtype=torch.int32, device=device)
+    locs = torch.arange(5, device=device, dtype=torch.int32).view(1, 5)
+    lru = torch.arange(4, device=device, dtype=torch.int16).view(1, 4)
+    state = Selection()
+    state.direct_backup = backup
+    state.direct_decode = decode = HiSparseDecode(tags.new_empty((1, 6)), 4)
+    state.num_real_reqs = rt.count.new_ones(1)
+    state.req_device_buffer_tokens = [tags]
+    state.req_device_buffer_token_locs = [locs]
+    state.lru_slots = [lru]
+    state.swap_in_block_size = 256
+    state._pool_layer_index = {7: 0}
+    state.mem_pool_device = SimpleNamespace(start_layer=7)
+    ids = rt.blocks.new_zeros(1)
+    lengths = rt.count.new_tensor([11])
+    top = tags.new_tensor([rows if block_size == 1 else [2, 4]])
+
+    def select():
+        if block_size == 1:
+            return state.swap_in_selected_pages(ids, lengths, top, 7)
+        return state.swap_in_selected_blocks(ids, lengths, top, 7, block_size)
+
+    before = tags.clone(), lru.clone()
+    decode.prepare([lease])
+    with pytest.raises(RuntimeError, match="slot 0, generation 9"):
+        with decode.forward(ids):
+            for short in (1, 0):
+                rt.short.fill_(short)
+                result = select()
+                assert result.eq(-1).all() and not decode.success.item()
+                assert rt.count.item() == short
+                assert kv.eq(77).all()
+                assert torch.equal(tags, before[0]) and torch.equal(lru, before[1])
+    assert decode.errors[0, 0].item() == 0
+    assert decode.errors[0, 8].item() == 0
+    backup.success.zero_()
+    backup.errors[0].fill_(13)
+    decode.prepare([lease])
+    with pytest.raises(RuntimeError, match="slot 0, generation 9"):
+        with decode.forward(ids):
+            select()
+    assert decode.errors.eq(13).all() and kv.eq(77).all()
+    backup.success.fill_(True)
+    decode.prepare([lease])
+    with decode.forward(ids):
+        result = select()
+        assert decode.success.item() and rt.count.item() == 1
+        assert torch.equal(kv[0, result[0]], expected)
+        assert tags[0, :4].tolist() == rows
+        select()
+        assert not rt.count.item() and decode.success.item()
+        assert decode.errors.eq(-1).all()
+
+
+def test_direct_decode_graph_replays_padded_batches_and_failures():
+    from sglang.srt.managers.hisparse_coordinator import HiSparseCoordinator
+    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecode, HiSparseDecodeError
+
+    class Selection:
+        _swap_direct_layer = HiSparseCoordinator._swap_direct_layer
+        swap_in_direct = HiSparseCoordinator.swap_in_direct
+        swap_in_selected_pages = HiSparseCoordinator.swap_in_selected_pages
+
+    device = torch.device("cuda")
+    rt = _ReadRuntime(device, 8)
+    kv = torch.randint(256, (1, 48, 512), dtype=torch.uint8, device=device)
+    backup = HiSparseBackup([HiSparseLayerLayout(0, (kv,))], rt, 3)
+    leases = [backup.bind(backup.reserve(11), i, i + 1) for i in range(2)]
+    for i, lease in enumerate(leases):
+        backup.append(lease, 0, torch.arange(10, device=device) + i * 11)
+    expected = kv.clone()
+    backup.stream = rt.stream = torch.cuda.Stream()
+    tags = torch.full((3, 5), -1, dtype=torch.int32, device=device)
+    locs = torch.arange(32, 47, dtype=torch.int32, device=device).view(3, 5)
+    lru = torch.arange(4, dtype=torch.int16, device=device).repeat(3, 1)
+    state = Selection()
+    state.direct_backup = backup
+    state.direct_decode = decode = HiSparseDecode(tags.new_empty((3, 4)), 4)
+    state.num_real_reqs = rt.count.new_zeros(1)
+    state.req_device_buffer_tokens = [tags]
+    state.req_device_buffer_token_locs = [locs]
+    state.lru_slots = [lru]
+    state.swap_in_block_size = 256
+    state._pool_layer_index = None
+    ids = torch.zeros(3, dtype=torch.int64, device=device)
+    lengths = rt.count.new_full((3,), 11)
+    top = tags.new_tensor([[4, 5, 8, 9]] * 3)
+
+    def step():
+        with decode.capture(3):
+            state.swap_in_selected_pages(ids, lengths, top, 0)
+
+    decode.prepare_capture(3)
+    before = kv.clone()
+    graph = _capture(step)
+    assert not rt.count.item() and torch.equal(kv, before)
+    assert tags.eq(-1).all()
+    # Reordered active requests, with the third row remaining padding.
+    ids[:2] = ids.new_tensor([1, 0])
+    state.num_real_reqs.fill_(2)
+    decode.prepare([leases[1], leases[0]])
+    with decode.forward(ids[:2], allow_partial=True):
+        graph.replay()
+    assert decode.failures == ()
+    assert torch.equal(kv[0, decode.output[0]], expected[0, [15, 16, 19, 20]])
+    assert torch.equal(kv[0, decode.output[1]], expected[0, [4, 5, 8, 9]])
+    assert decode.output[2].eq(-1).all()
+
+    tags.fill_(-1)
+    kv[0, 37:42].fill_(77)
+    backup.success[1] = False
+    decode.prepare([leases[1], leases[0]])
+    with decode.forward(ids[:2], allow_partial=True):
+        graph.replay()
+    assert [i for i, _ in decode.failures] == [0]
+    assert decode.output[0].eq(-1).all() and kv[0, 37:42].eq(77).all()
+    assert torch.equal(kv[0, decode.output[1]], expected[0, [4, 5, 8, 9]])
+    backup.success[1] = True
+
+    # The same graph must ignore the former second row and reject a short read.
+    tags.fill_(-1)
+    ids[0] = 0
+    state.num_real_reqs.fill_(1)
+    rt.short.fill_(1)
+    before = kv.clone()
+    decode.prepare([leases[0]])
+    with pytest.raises(HiSparseDecodeError, match="slot 0"):
+        with decode.forward(ids[:1], allow_partial=True):
+            graph.replay()
+    assert torch.equal(kv, before) and tags.eq(-1).all()
+    assert decode.output[1:].eq(-1).all()
+    rt.short.zero_()
+    decode.prepare([leases[0]])
+    with decode.forward(ids[:1], allow_partial=True):
+        graph.replay()
+    assert decode.failures == ()
+    assert torch.equal(kv[0, decode.output[0]], expected[0, [4, 5, 8, 9]])
+    graph.reset()
 
 
 if __name__ == "__main__":

@@ -5296,7 +5296,9 @@ class Scheduler(
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:
-            ready_reqs = self.hisparse_coordinator.move_ready_reqs(self.running_reqs)
+            ready_reqs = self.hisparse_coordinator.move_ready_reqs(
+                self.running_reqs, on_failure=self._abort_unavailable
+            )
             if len(ready_reqs) > 0:
                 new_batch = self._build_hisparse_decode_batch(ready_reqs)
                 if running_batch.is_empty():
@@ -5850,6 +5852,12 @@ class Scheduler(
             self.prefill_admission_no_token = True
         # Requests no memory will ever come back for; aborted after the loop.
         unschedulable: List[Req] = []
+        oversized: List[Req] = []
+        coordinator = getattr(self, "hisparse_coordinator", None)
+        backup = coordinator.direct_backup if coordinator is not None else None
+        if backup is not None:
+            from sglang.srt.mem_cache.hisparse.backup import HiSparseCapacityError
+
         streaming_sessions_enabled = bool(
             getattr(
                 getattr(self, "server_args", None), "enable_streaming_session", False
@@ -5926,12 +5934,26 @@ class Scheduler(
                         self.schedule_planner.mark_admission_skipped(req)
                     continue
 
-                outcome = adder.add_one_req(
-                    req,
-                    match=scope,
-                    has_chunked_req=(self.chunked_req is not None),
-                    truncation_align_size=self.truncation_align_size,
-                )
+                if backup is not None:
+                    try:
+                        if not backup.reserve_request(req):
+                            # Retry the head request after a live lease retires.
+                            self.prefill_admission_no_token = True
+                            break
+                    except HiSparseCapacityError:
+                        oversized.append(req)
+                        continue
+                outcome = None
+                try:
+                    outcome = adder.add_one_req(
+                        req,
+                        match=scope,
+                        has_chunked_req=(self.chunked_req is not None),
+                        truncation_align_size=self.truncation_align_size,
+                    )
+                finally:
+                    if backup is not None and (outcome is None or not outcome.admitted):
+                        backup.cancel_request(req)
                 if outcome.scan_verdict == AddReqResult.UNSCHEDULABLE:
                     # No holder can free enough memory for a later retry.
                     unschedulable.append(req)
@@ -5950,6 +5972,10 @@ class Scheduler(
                 if outcome.scan_verdict != AddReqResult.CONTINUE:
                     break
 
+        for req in oversized:
+            self._abort_unavailable(
+                req, message="Request exceeds total HiSparse storage capacity."
+            )
         for req in unschedulable:
             if self.disaggregation_mode == DisaggregationMode.PREFILL:
                 # As a queued abort: the sender goes before the KV it reads.
@@ -6846,14 +6872,42 @@ class Scheduler(
                         req.lora_id for req in self._get_all_pp_reqs()
                     }
                 self.resolve_forward_inputs(batch, self.future_map)
-                batch_result = self.model_worker.forward_batch_generation(
-                    batch, **kwargs
-                )
+                if (
+                    batch.forward_mode.is_decode()
+                    and self.hisparse_coordinator is not None
+                    and self.hisparse_coordinator.direct_decode is not None
+                ):
+                    from sglang.srt.mem_cache.hisparse.refill import HiSparseDecodeError
+
+                    try:
+                        batch_result = self.model_worker.forward_batch_generation(
+                            batch, **kwargs
+                        )
+                    except HiSparseDecodeError as exc:
+                        # No sampling or token relay took place. Finalize the
+                        # launched step in the normal result-processing phase.
+                        return GenerationBatchResult(
+                            hisparse_decode_error=str(exc), forward_launch=launch
+                        )
+                else:
+                    batch_result = self.model_worker.forward_batch_generation(
+                        batch, **kwargs
+                    )
                 if batch_result.has_sampled_token_ids:
                     # Non-spec: relay via future_map, gathered next iter.
-                    self._relay_forward_payload(
-                        batch, batch.req_pool_indices, batch_result
-                    )
+                    if batch_result.hisparse_failed_rows:
+                        failed = {i for i, _ in batch_result.hisparse_failed_rows}
+                        keep = [i for i in range(len(batch.reqs)) if i not in failed]
+                        self.future_map.stash(
+                            batch.req_pool_indices[keep],
+                            RelayPayload(
+                                bonus_tokens=batch_result.next_token_ids[keep]
+                            ),
+                        )
+                    else:
+                        self._relay_forward_payload(
+                            batch, batch.req_pool_indices, batch_result
+                        )
                     batch.input_ids = None
                 self.update_cache_from_scheduler(batch, batch_result)
                 self._copy_auxiliary_output_to_cpu(batch, batch_result)
@@ -7107,6 +7161,18 @@ class Scheduler(
         # Flush async trace ops here: in overlap mode this CPU work runs while
         # the next batch's GPU forward is in flight, giving free overlap.
         flush_trace_batch(batch.reqs)
+        if (
+            isinstance(result, GenerationBatchResult)
+            and result.hisparse_decode_error is not None
+        ):
+            # Synchronize the final model work before releasing KV and leases.
+            self.device_module.current_stream().synchronize()
+            self._on_step_processed(batch, result)
+            logger.error("%s", result.hisparse_decode_error)
+            for req in batch.reqs:
+                self._abort_unavailable(req, message=result.hisparse_decode_error)
+            self.tree_cache.flush_pending_backups()
+            return
         # Extend and idle results always publish; decode steps are throttled
         # to the publish interval. An idle batch exists only to join
         # attention-DP collectives while other ranks have work, and on_idle
@@ -8679,7 +8745,11 @@ def run_scheduler_process(
                 scheduler.async_d2h_worker = None
             # Graceful path only: on the exception path the GPU may be wedged
             # and the synchronize() in destroy() could itself hang.
-            if scheduler.gracefully_exit:
+            if scheduler.gracefully_exit and not (
+                hit_exception
+                and scheduler.hisparse_coordinator is not None
+                and scheduler.hisparse_coordinator.direct_backup is not None
+            ):
                 # Captured graphs can hold communicator state: free them first,
                 # while every communicator still exists (a platform may tear
                 # distributed state down in release_host_resources()). Not after
@@ -8689,6 +8759,13 @@ def run_scheduler_process(
                         scheduler.release_all_cuda_graphs()
                     except Exception:
                         logger.exception("Failed to release captured graphs")
+                        if (
+                            scheduler.hisparse_coordinator is not None
+                            and scheduler.hisparse_coordinator.direct_backup is not None
+                        ):
+                            # The graph still contains native link pointers.
+                            # Keep the link alive until this worker exits.
+                            raise
                 scheduler.release_host_resources()
                 close_custom_all_reduce()
                 # Last: anything above may still need a working communicator.

@@ -1309,7 +1309,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         # graph; backends read it from self.model_runner.hisparse_coordinator.
         forward_batch.hisparse_coordinator = self.model_runner.hisparse_coordinator
         if forward_batch.hisparse_coordinator is not None:
-            forward_batch.hisparse_coordinator.num_real_reqs.fill_(bs)
+            coordinator = forward_batch.hisparse_coordinator
+            if coordinator.direct_decode is not None:
+                coordinator.direct_decode.prepare_capture(bs)
+                coordinator.num_real_reqs.zero_()
+            else:
+                coordinator.num_real_reqs.fill_(bs)
 
         if buffers.ngram_embedding_info is not None:
             forward_batch.ngram_embedding_info = buffers.ngram_embedding_info.slice(bs)
@@ -1333,6 +1338,13 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         return forward_batch, pp_proxy_tensors
 
     def capture(self) -> None:
+        coordinator = self.model_runner.hisparse_coordinator
+        if (
+            coordinator is not None
+            and coordinator.direct_decode is not None
+            and get_foundry_adapter().enabled
+        ):
+            raise ValueError("HiSparse Direct requires native CUDA graph capture")
         # Foundry: SAVE archives the graphs this loop captures, LOAD restores them.
         with (
             self.model_context(),
@@ -1522,6 +1534,16 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
             self._init_capture_attn_metadata(attn_backend, forward_batch)
 
             def run_once():
+                coordinator = forward_batch.hisparse_coordinator
+                direct = coordinator.direct_decode if coordinator is not None else None
+                with (
+                    direct.capture(bs)
+                    if direct is not None
+                    else contextlib.nullcontext()
+                ):
+                    return run_model()
+
+            def run_model():
                 if self.uocr_graph_io is not None:
                     self.uocr_graph_io.record_prologue(forward_batch)
                 # Debug replay retains this callback beyond the capture scope.
@@ -2155,6 +2177,12 @@ class DecodeCudaGraphRunner(BaseCudaGraphRunner):
         forward_batch: ForwardBatch,
         pp_proxy_tensors: Optional[PPProxyTensors] = None,
     ) -> Union[LogitsProcessorOutput, PPProxyTensors]:
+        coordinator = self.model_runner.hisparse_coordinator
+        if coordinator is not None and coordinator.direct_decode is not None:
+            if coordinator.direct_decode.batch_size != forward_batch.batch_size:
+                raise RuntimeError(
+                    "HiSparse Direct graph replay requires live batch identities"
+                )
         timer_ctx = device_timer_ctx(
             self.model_runner.device_timer, forward_batch.forward_mode.name.lower()
         )

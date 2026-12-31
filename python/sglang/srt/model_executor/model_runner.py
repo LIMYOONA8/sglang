@@ -386,6 +386,7 @@ class ModelRunnerOutput:
     routed_experts_output: Optional[TopkCaptureOutput] = None
     indexer_topk_output: Optional[TopkCaptureOutput] = None
     kv_weight_version_record: Optional[KvWeightVersionRecord] = None
+    hisparse_failed_rows: tuple[tuple[int, str], ...] = ()
 
 
 def resolve_draft_attention_backend(
@@ -1319,6 +1320,47 @@ class ModelRunner:
         from sglang.srt.mem_cache.sparsity import parse_hisparse_config
 
         hisparse_cfg = parse_hisparse_config()
+        storage_config = None
+        if "storage" in hisparse_cfg.sparse_extra_config:
+            from sglang.srt.mem_cache.hisparse.runtime import MFlashKVConfig
+            from sglang.srt.runtime_context import get_disagg
+
+            storage_config = MFlashKVConfig.from_storage(
+                hisparse_cfg.sparse_extra_config
+            )
+            if storage_config is not None:
+                parallel = get_parallel()
+                if (
+                    self.device != "cuda"
+                    or parallel.launch_world_size != 1
+                    or parallel.dp_size != 1
+                    or get_disagg().disaggregation_mode != "null"
+                    or not self.spec_algorithm.is_none()
+                ):
+                    raise ValueError(
+                        "HiSparse MFlashKV requires a single CUDA worker without "
+                        "disaggregation or speculative decoding"
+                    )
+                if not get_schedule().disable_overlap_schedule:
+                    raise ValueError(
+                        "HiSparse MFlashKV requires --disable-overlap-schedule"
+                    )
+                if check_cuda_graph_backend(Phase.DECODE, Backend.BREAKABLE):
+                    raise ValueError(
+                        "HiSparse MFlashKV requires full decode CUDA graphs"
+                    )
+                if check_cuda_graph_backend(Phase.DECODE, Backend.FULL):
+                    from sglang.srt.runtime_context import get_flags
+                    from sglang.srt.utils.foundry_adapter import get_foundry_adapter
+
+                    if get_foundry_adapter().enabled:
+                        raise ValueError(
+                            "HiSparse MFlashKV requires native CUDA graph capture"
+                        )
+                    if get_flags().capture.enable_torch_compile:
+                        raise ValueError(
+                            "HiSparse MFlashKV does not support compiled decode graphs yet"
+                        )
         hisparse_top_k = getattr(
             self.model_config.hf_text_config, "index_topk", hisparse_cfg.top_k
         )
@@ -1331,6 +1373,7 @@ class ModelRunner:
             tp_group=get_dp_tp_group().cpu_group,
             host_to_device_ratio=hisparse_cfg.host_to_device_ratio,
             swap_in_block_size=hisparse_cfg.swap_in_block_size,
+            storage_config=storage_config,
             shared_index_layers=resolve_shared_index_layers(
                 hf_text_config=self.model_config.hf_text_config,
             ),
@@ -1359,6 +1402,14 @@ class ModelRunner:
                 return
             size = runner.max_bs
             self.post_capture_decode_max_bs = size
+            if (
+                self.hisparse_coordinator is not None
+                and self.hisparse_coordinator.direct_decode is not None
+            ):
+                # This sizing probe resembles a served batch but owns no
+                # storage leases. Retain the eager activation reserve.
+                self.post_capture_unreplayable_shapes.append((phase, size))
+                return
             forward_batch, pp_proxy_tensors = runner.served_replay_batch(size)
         else:
             runner = self.prefill_cuda_graph_runner
@@ -2541,6 +2592,7 @@ class ModelRunner:
                 and self.decode_cuda_graph_runner.can_run_graph(forward_batch)
             )
 
+            direct_decode = None
             if (
                 forward_batch.forward_mode.is_decode()
                 and self.hisparse_coordinator is not None
@@ -2548,6 +2600,7 @@ class ModelRunner:
                 forward_batch.hisparse_coordinator = self.hisparse_coordinator
                 self.hisparse_coordinator.wait_for_pending_backup()
                 self.hisparse_coordinator.num_real_reqs.fill_(forward_batch.batch_size)
+                direct_decode = self.hisparse_coordinator.direct_decode
 
             if self.uocr_greedy_graph is not None:
                 self.uocr_greedy_graph.before_forward(
@@ -2558,11 +2611,26 @@ class ModelRunner:
 
             # Replay cuda graph if applicable
             if can_run_graph:
-                ret = self.decode_cuda_graph_runner.execute(
-                    forward_batch,
-                    pp_proxy_tensors=pp_proxy_tensors,
+                with (
+                    direct_decode.forward(
+                        forward_batch.req_pool_indices, allow_partial=True
+                    )
+                    if direct_decode is not None
+                    else contextlib.nullcontext()
+                ):
+                    ret = self.decode_cuda_graph_runner.execute(
+                        forward_batch,
+                        pp_proxy_tensors=pp_proxy_tensors,
+                    )
+                    if direct_decode is not None:
+                        self.hisparse_coordinator.direct_backup.check_link_health()
+                return ModelRunnerOutput(
+                    logits_output=ret,
+                    can_run_graph=can_run_graph,
+                    hisparse_failed_rows=(
+                        direct_decode.failures if direct_decode is not None else ()
+                    ),
                 )
-                return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
 
             # DP / MLP-sync padding + attn-tp normalization. Only the decode
             # cuda-graph path above pre-pads its static buffers and returns
@@ -2607,6 +2675,14 @@ class ModelRunner:
                         forward_batch, **kwargs
                     )
                 can_run_graph = True
+            elif direct_decode is not None:
+                with direct_decode.forward(
+                    forward_batch.req_pool_indices, allow_partial=True
+                ):
+                    ret = self.eager_runner.execute(
+                        forward_batch, pp_proxy_tensors=pp_proxy_tensors
+                    )
+                    self.hisparse_coordinator.direct_backup.check_link_health()
             else:
                 # Eager: decode / extend / idle dispatched inside the runner.
                 ret = self.eager_runner.execute(
@@ -2619,7 +2695,13 @@ class ModelRunner:
             ):
                 forward_batch.post_forward_mlp_sync_batch(ret)
 
-            return ModelRunnerOutput(logits_output=ret, can_run_graph=can_run_graph)
+            return ModelRunnerOutput(
+                logits_output=ret,
+                can_run_graph=can_run_graph,
+                hisparse_failed_rows=(
+                    direct_decode.failures if direct_decode is not None else ()
+                ),
+            )
 
     def sample(
         self,
